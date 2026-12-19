@@ -1,0 +1,60 @@
+name: loopforge
+services:
+  platform:
+    hostname: ${LOOPFORGE_WORKSPACE_HOSTNAME:-loopforge-platform}
+    image: loopforge-platform:server-amd64
+    ports:
+      - "${LOOPFORGE_BIND:-0.0.0.0}:${AGENTFLOW_HTTP_PORT:-8090}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      AGENTFLOW_HTTP_PORT: 8080
+      AGENTFLOW_MYSQL_DSN: ${AGENTFLOW_MYSQL_DSN:?Configure RDS first}
+      AGENTFLOW_SESSION_SECRET: ${AGENTFLOW_SESSION_SECRET:?Configure secrets first}
+      AGENTFLOW_PROJECT_CREDENTIAL_KEY: ${AGENTFLOW_PROJECT_CREDENTIAL_KEY:?Configure secrets first}
+      AGENTFLOW_CREDENTIAL_KEYS: ${AGENTFLOW_CREDENTIAL_KEYS:?Configure secrets first}
+      AGENTFLOW_AUTH_REQUIRED: "true"
+      AGENTFLOW_ALLOW_SIGNUP: ${AGENTFLOW_ALLOW_SIGNUP:-true}
+      AGENTFLOW_SECURE_COOKIES: ${AGENTFLOW_SECURE_COOKIES:-false}
+      AGENTFLOW_PUBLIC_URL: ${AGENTFLOW_PUBLIC_URL:-}
+      AGENTFLOW_ASSISTANT_SESSION_DIR: /data/assistant
+      AGENTFLOW_CONVERSATION_DIR: ${LOOPFORGE_DATA_DIR}/conversations
+      AGENTFLOW_CONVERSATION_RELAY_HOST: ${AGENTFLOW_CONVERSATION_RELAY_HOST:-platform}
+      AGENTFLOW_CONVERSATION_DOCKER_NETWORK: ${AGENTFLOW_CONVERSATION_DOCKER_NETWORK:-${COMPOSE_PROJECT_NAME:-loopforge}_default}
+      AGENTFLOW_CLARIFY_SESSION_DIR: /data/clarify
+      AGENTFLOW_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-loopforge}_default
+      AGENTFLOW_PLATFORM_MCP_URL: http://platform:8080
+      AGENTFLOW_ISOLATED_IMAGE: loopforge-platform:server-amd64
+      LOOPFORGE_OFFLINE: ${LOOPFORGE_OFFLINE:-0}
+      LOOPFORGE_RELEASE_CHECK: ${LOOPFORGE_RELEASE_CHECK:-1}
+      AGENTFLOW_BROWSER: ${AGENTFLOW_BROWSER:-}
+      AGENTFLOW_BROWSER_IMAGE: ${AGENTFLOW_BROWSER_IMAGE:-}
+      AGENTFLOW_WORKSPACE_IDLE_TIMEOUT: ${AGENTFLOW_WORKSPACE_IDLE_TIMEOUT:-1h}
+      AGENTFLOW_RUNNER_BINARY: /app/bin/agentflow-runner-{os}-{arch}
+      AGENTFLOW_GATE_MCP_BINARY: /app/bin/agentflow-gate-mcp-{os}-{arch}
+      AGENTFLOW_RUNTIME_CLI_DIR: ${LOOPFORGE_DATA_DIR}/cli
+      HOME: ${LOOPFORGE_DATA_DIR}/home
+    command: ["-workspaces", "${LOOPFORGE_DATA_DIR}/workspaces"]
+    volumes:
+      - platform-data:/data
+      - ${LOOPFORGE_DATA_DIR}:${LOOPFORGE_DATA_DIR}
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health?ready=1', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    restart: unless-stopped
+  db-client:
+    profiles: [tools]
+    image: mysql:8.4
+    environment:
+      MYSQL_PWD: ${RDS_PASSWORD:?Configure RDS first}
+      RDS_HOST: ${RDS_HOST:?Configure RDS first}
+      RDS_PORT: ${RDS_PORT:-3306}
+      RDS_USER: ${RDS_USER:?Configure RDS first}
+      RDS_DATABASE: ${RDS_DATABASE:?Configure RDS first}
+    entrypoint: ["sh", "-ec", "exec mysql --batch --skip-column-names --host=\"$${RDS_HOST}\" --port=\"$${RDS_PORT}\" --user=\"$${RDS_USER}\" \"$${RDS_DATABASE}\""]
+volumes:
+  platform-data:
