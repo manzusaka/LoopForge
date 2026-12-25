@@ -303,14 +303,25 @@ const (
 	RunEventSandboxSelected    = "sandbox.selected"
 	RunEventFailed             = "run.failed"
 	RunEventUndeliveredChanges = "workspace.undelivered_changes"
+	// RunEventExecutionUnbound records an auto-assigned run losing its machine
+	// before the VM started (pre-launch recheck failure) and re-entering the
+	// elastic queue.
+	RunEventExecutionUnbound = "execution.unbound"
+	// RunEventLaunchFailed records an actual launch failure after admission:
+	// exhausted host resources or a pinned machine that cannot start.
+	RunEventLaunchFailed = "run.launch_failed"
 )
 
 type RunEvent struct {
-	ID        string    `json:"id"`
-	RunID     string    `json:"runId"`
-	NodeID    string    `json:"nodeId,omitempty"`
-	Type      string    `json:"type"`
-	Message   string    `json:"message"`
+	ID      string `json:"id"`
+	RunID   string `json:"runId"`
+	NodeID  string `json:"nodeId,omitempty"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	// Code optionally classifies the event (e.g. sandbox_not_ready,
+	// sandbox_resources_exhausted) so the frontend can render a matching
+	// banner without string matching on the message.
+	Code      string    `json:"code,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 }
 

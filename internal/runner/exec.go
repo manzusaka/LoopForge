@@ -327,6 +327,21 @@ type execResult struct {
 	outputs       *domain.RunnerTaskOutputs
 }
 
+// sandboxLaunchRecoveryState maps typed sandbox launch failures (pre-launch
+// recheck rejection, physical resource exhaustion) to recovery states the
+// engine understands.
+func sandboxLaunchRecoveryState(err error) string {
+	var notReady flowruntime.ErrMicrosandboxNotReady
+	if errors.As(err, &notReady) {
+		return domain.RunRecoverySandboxNotReady
+	}
+	var exhausted flowruntime.ErrSandboxResourcesExhausted
+	if errors.As(err, &exhausted) {
+		return domain.RunRecoverySandboxResourcesExhausted
+	}
+	return ""
+}
+
 func runnerErrorRecoveryState(err error) string {
 	if errors.Is(err, flowruntime.ErrMaxTurns) {
 		return domain.RunRecoveryRetryDecision

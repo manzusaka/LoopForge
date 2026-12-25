@@ -216,6 +216,12 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	// deps 由所有领域共享，schedule 服务就绪后回填一次即全局可见。
 	d.schedule = sched
 	api.runners.startRunnerSweeper()
+	// The platform execution node runs the same local Microsandbox readiness
+	// loop as a Runner when it executes locally, so platform admission reads
+	// a structured report instead of a cached boolean probe.
+	if api.engine != nil && api.engine.LocalExecutionEnabled() {
+		runtime.StartMicrosandboxReadinessLoop(context.Background(), nil)
+	}
 	runAfterGate(bg.gate(), api.evolution.startReplayMonitor)
 	if bg != nil && bg.sopDetectionContext != nil {
 		go api.evolution.monitorSOPDetection(bg.sopDetectionContext, bg.gate())
@@ -717,6 +723,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	g.POST("/api/runners/:id/models/probe", api.runners.probeRunnerModels)
 	g.PUT("/api/runners/:id/models", api.runners.saveRunnerLoginModels)
 	g.POST("/api/runners/heartbeat", api.runners.runnerHeartbeat)
+	g.POST("/api/runners/:id/microsandbox/readiness/refresh", api.runners.runnerMicrosandboxRefresh)
 	g.GET("/api/runners/tasks", api.runners.runnerTasksCollection)
 	g.POST("/api/runners/tasks", api.runners.runnerTasksCollection)
 	g.POST("/api/runners/tasks/claim", api.runners.runnerTaskClaim)

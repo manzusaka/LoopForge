@@ -22,6 +22,7 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/gitwork"
 	"agentflow/internal/repo"
+	"agentflow/internal/runtime"
 
 	"github.com/gin-gonic/gin"
 )
@@ -235,7 +236,19 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 				list[i].LoginModels = nil
 			}
 		}
-		c.JSON(http.StatusOK, list)
+		admin := signedIn && h.isPlatformAdmin(c.Request)
+		cards := make([]runnerCardView, 0, len(list))
+		for _, runner := range list {
+			cards = append(cards, runnerCardView{
+				RunnerProjectView:            repo.RunnerProjectView{Runner: runner},
+				MicrosandboxState:            string(runner.MicrosandboxReadinessState(time.Now())),
+				MicrosandboxProblems:         runner.MicrosandboxReadiness.Problems(),
+				MicrosandboxChecking:         runner.MicrosandboxChecking,
+				CanRefreshMicrosandbox:       admin || (signedIn && runner.OwnerUserID == user.ID),
+				MinMicrosandboxRunnerVersion: domain.RunnerVersionMicrosandbox,
+			})
+		}
+		c.JSON(http.StatusOK, cards)
 		return
 	}
 	if !signedIn {
@@ -265,7 +278,10 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 			list[i].Load = &load
 		}
 	}
-	c.JSON(http.StatusOK, list)
+	admin := h.isPlatformAdmin(c.Request)
+	c.JSON(http.StatusOK, runnerCardViews(list, func(runner domain.Runner) bool {
+		return runnerCanRefreshMicrosandbox(h, runner, user.ID, projectID, admin)
+	}))
 }
 
 func runnerViewForUser(runner domain.Runner, userID int64) domain.Runner {
@@ -317,6 +333,9 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 		// same rule PUT /api/runners/default enforces.
 		"minRunnerVersion":                  domain.RunnerVersionDefaultSelection,
 		"minPrivilegedSandboxRunnerVersion": domain.RunnerVersionPrivilegedSandbox,
+		// minMicrosandboxRunnerVersion keeps the frontend from hardcoding the
+		// Microsandbox readiness version gate.
+		"minMicrosandboxRunnerVersion": domain.RunnerVersionMicrosandbox,
 	}
 	if projectID != "" {
 		result["personalRunnerId"] = defaults.PersonalRunnerID
@@ -347,6 +366,7 @@ func (h *runnersHandlers) platformRunnerStatus(ctx context.Context, projectID st
 			status.Status = domain.RunnerStatusOnline
 		}
 	}
+	status.MicrosandboxState = string(runtime.MicrosandboxPlatformState())
 	return status, nil
 }
 

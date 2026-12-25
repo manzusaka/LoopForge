@@ -1,0 +1,316 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"agentflow/internal/domain"
+)
+
+// installFakeMSB writes a fake msb CLI on PATH that logs every argv line to
+// MSB_LOG and fails or succeeds per MSB_* controls.
+func installFakeMSB(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "msb.log")
+	script := filepath.Join(bin, "msb")
+	content := `#!/bin/sh
+echo "$@" >> "$MSB_LOG"
+case "$1" in
+  inspect) [ "$MSB_INSPECT" = "exists" ] || { echo "sandbox not found" >&2; exit 1; } ;;
+  image)
+    case "$2" in
+      inspect) [ "$MSB_IMAGE" = "preset" ] || { echo "image not found" >&2; exit 1; } ;;
+      list) [ "$MSB_LIST_FAIL" = "1" ] && { echo "catalog ancestor / permits path substitution" >&2; exit 1; } ;;
+    esac ;;
+  create) [ "$MSB_CREATE_FAIL" = "1" ] && { echo "$MSB_CREATE_STDERR" >&2; exit 1; } ;;
+  exec) [ "$MSB_EXEC_FAIL" = "1" ] && { echo "exec failed" >&2; exit 1; } ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MSB_LOG", log)
+	t.Setenv("MSB_IMAGE", "preset")
+	t.Setenv("MSB_INSPECT", "missing")
+	msbBinary = syncOnceValuePath(script)
+	t.Cleanup(func() { msbBinary = syncOnceValuePath("msb") })
+	return log
+}
+
+func syncOnceValuePath(path string) func() (string, error) {
+	var once struct {
+		done  bool
+		value string
+		mu    sync.Mutex
+	}
+	return func() (string, error) {
+		once.mu.Lock()
+		defer once.mu.Unlock()
+		if !once.done {
+			once.done, once.value = true, path
+		}
+		return once.value, nil
+	}
+}
+
+func msbLogLines(t *testing.T, log string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+func usePassingReadinessLoop(t *testing.T) {
+	t.Helper()
+	old := defaultReadinessLoop
+	defaultReadinessLoop = newTestReadinessLoop()
+	t.Cleanup(func() { defaultReadinessLoop = old })
+}
+
+func useFailingReadinessLoop(t *testing.T, key, reason string) {
+	t.Helper()
+	old := defaultReadinessLoop
+	loop := newTestReadinessLoop()
+	loop.probes[key] = func(ctx context.Context) domain.MicrosandboxCheck {
+		return domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckFailed, Reason: reason}
+	}
+	defaultReadinessLoop = loop
+	t.Cleanup(func() { defaultReadinessLoop = old })
+}
+
+func testMSBProfile() (domain.SandboxProfile, domain.DockerfileDefinition) {
+	profile := domain.SandboxProfile{ID: "msb-test", Name: "msb-test", Driver: domain.SandboxDriverMicrosandbox}
+	dockerfile := domain.DockerfileDefinition{ID: "df", Content: "FROM python:3.12-slim\n"}
+	return profile, dockerfile
+}
+
+func TestCreateMicrosandboxGatesOnReadinessBeforeAnyVM(t *testing.T) {
+	log := installFakeMSB(t)
+	useFailingReadinessLoop(t, domain.MicrosandboxCheckRuntime, "msb image list 执行失败")
+	profile, dockerfile := testMSBProfile()
+	_, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err == nil {
+		t.Fatal("a failing readiness report must reject the sandbox")
+	}
+	var notReady ErrMicrosandboxNotReady
+	if !asErr(err, &notReady) {
+		t.Fatalf("error %v is not ErrMicrosandboxNotReady", err)
+	}
+	if lines := msbLogLines(t, log); len(lines) != 0 {
+		t.Fatalf("no msb call may happen before the gate passes, got %v", lines)
+	}
+}
+
+func TestMSBSandboxCreateArgvCarriesManagedIdentity(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	workspace := t.TempDir()
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1/node-a", workspace, profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msb := sandbox.(*msbSandbox)
+	msb.msbBin = "msb"
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	lines := msbLogLines(t, log)
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "agentflow-msb-run-1node-a") {
+		t.Fatalf("instance name must be dedicated and safe: %s", joined)
+	}
+	if !strings.Contains(joined, "--label agentflow.managed=true") ||
+		!strings.Contains(joined, "--label agentflow.sandbox=run-1node-a") {
+		t.Fatalf("create must carry managed labels: %s", joined)
+	}
+	if !strings.Contains(joined, "--mount-dir "+workspace+":/workspace") {
+		t.Fatalf("create must mount the task workspace: %s", joined)
+	}
+	if strings.Contains(joined, " list ") || strings.Contains(joined, "list\n") {
+		t.Fatalf("the driver must never call msb list: %s", joined)
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "create") && strings.Contains(line, "image") && strings.Contains(line, "list") {
+			t.Fatalf("create must not list images: %s", line)
+		}
+	}
+	var createLine string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "create") {
+			createLine = line
+		}
+	}
+	if !strings.Contains(createLine, "--security restricted") ||
+		!strings.Contains(createLine, "--deployment-profile multi-tenant") {
+		t.Fatalf("restricted security profile required: %s", createLine)
+	}
+	if !strings.Contains(createLine, "agentflow/") {
+		t.Fatalf("create must use the imported image tag: %s", createLine)
+	}
+}
+
+func TestMSBSandboxPortsAreLoopboundAndDistinct(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	first, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := createMicrosandbox(context.Background(), "run-2", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstMSB := first.(*msbSandbox)
+	secondMSB := second.(*msbSandbox)
+	if err := firstMSB.PublishPorts([]int{3000, 5173}); err != nil {
+		t.Fatal(err)
+	}
+	if err := secondMSB.PublishPorts([]int{3000}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := first.Exec(ctx, CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Exec(ctx, CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	firstPorts, secondPorts := firstMSB.Ports(), secondMSB.Ports()
+	if firstPorts[3000] == secondPorts[3000] {
+		t.Fatalf("same guest port mapped to the same host port %d across instances", firstPorts[3000])
+	}
+	if firstPorts[3000] == firstPorts[5173] {
+		t.Fatal("distinct guest ports must not share one host port")
+	}
+	joined := strings.Join(msbLogLines(t, log), "\n")
+	if strings.Contains(joined, "-p 0.0.0.0:") || strings.Contains(joined, "-p :") {
+		t.Fatalf("published ports must bind loopback only: %s", joined)
+	}
+	if !strings.Contains(joined, "-p 127.0.0.1:") {
+		t.Fatalf("create must publish ports on loopback: %s", joined)
+	}
+}
+
+func TestMSBSecretsNeverAppearInArgv(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "super-secret-token-value"
+	command := CommandSpec{Argv: []string{"claude", "--print"}}
+	command.projectCredentialEnv = map[string]string{"ANTHROPIC_API_KEY": secret}
+	command.credentialEnvKeys = []string{"ANTHROPIC_API_KEY"}
+	if _, err := sandbox.Exec(context.Background(), command, nil); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(msbLogLines(t, log), "\n")
+	if strings.Contains(joined, secret) {
+		t.Fatalf("secret value leaked into argv: %s", joined)
+	}
+	if !strings.Contains(joined, "copy") || !strings.Contains(joined, msbSecretsMount) {
+		t.Fatalf("secrets must travel through the tmpfs copy channel: %s", joined)
+	}
+}
+
+func TestMSBCloseOnlyTouchesItsOwnName(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := sandbox.Exec(ctx, CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lines := msbLogLines(t, log)
+	for _, line := range lines {
+		if strings.Contains(line, " list") || strings.Contains(line, "prune") {
+			t.Fatalf("Close must never batch-clean through list/prune: %s", line)
+		}
+	}
+	var stop, rm bool
+	for _, line := range lines {
+		if strings.HasPrefix(line, "stop agentflow-msb-run-1") {
+			stop = true
+		}
+		if strings.HasPrefix(line, "rm agentflow-msb-run-1") {
+			rm = true
+		}
+	}
+	if !stop || !rm {
+		t.Fatalf("Close must stop and remove its own instance: %v", lines)
+	}
+}
+
+func TestMSBCreateResourceExhaustionIsTyped(t *testing.T) {
+	installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	t.Setenv("MSB_CREATE_FAIL", "1")
+	t.Setenv("MSB_CREATE_STDERR", "error: failed to reserve memory: cannot allocate 2048 MiB for the sandbox")
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}}, nil)
+	var exhausted ErrSandboxResourcesExhausted
+	if !errors.As(execErr, &exhausted) {
+		t.Fatalf("msb create OOM must map to ErrSandboxResourcesExhausted, got %v", execErr)
+	}
+	if exhausted.AvailableMiB <= 0 {
+		t.Fatal("the error must read the host memory headroom")
+	}
+}
+
+func TestMSBDriverResolvesFromProfile(t *testing.T) {
+	installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := OpenRemoteSandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, SandboxResources{Dockerfile: dockerfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msb, ok := sandbox.(*msbSandbox)
+	if !ok {
+		t.Fatalf("OpenRemoteSandbox returned %T, want *msbSandbox", sandbox)
+	}
+	if msb.Driver() != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("driver=%q, want microsandbox", msb.Driver())
+	}
+}
+
+func TestMSBSandboxClosedBeforeStartIsNoop(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if lines := msbLogLines(t, log); len(lines) != 0 {
+		t.Fatalf("Close before first Exec must not touch the runtime: %v", lines)
+	}
+}

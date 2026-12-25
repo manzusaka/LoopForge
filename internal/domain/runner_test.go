@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestFrozenNativeSandboxCarriesLegacyEnvironmentVariables(t *testing.T) {
@@ -35,16 +36,35 @@ func TestFrozenNativeSandboxCarriesLegacyEnvironmentVariables(t *testing.T) {
 // responses strip GitToken from every repository entry (legacy single field
 // and the multi-repository list) and never mutate the caller's task.
 func TestRunnerSupportsMicrosandbox(t *testing.T) {
+	// FR-002: qualification comes from the structured readiness report; the
+	// legacy boolean alone no longer admits a runner.
+	passing := &MicrosandboxReadiness{CheckedAt: time.Now(),
+		Checks: []MicrosandboxCheck{
+			{Key: MicrosandboxCheckOSArch, Status: MicrosandboxCheckPassed, Version: "linux/amd64"},
+			{Key: MicrosandboxCheckRunnerVersion, Status: MicrosandboxCheckPassed, Version: RunnerVersionMicrosandbox},
+			{Key: MicrosandboxCheckKVM, Status: MicrosandboxCheckPassed},
+			{Key: MicrosandboxCheckRuntime, Status: MicrosandboxCheckPassed, Version: "msb 0.8.6"},
+			{Key: MicrosandboxCheckDocker, Status: MicrosandboxCheckPassed, Version: "27.0"},
+		}}
+	failing := &MicrosandboxReadiness{CheckedAt: time.Now(),
+		Checks: []MicrosandboxCheck{
+			{Key: MicrosandboxCheckOSArch, Status: MicrosandboxCheckPassed, Version: "linux/amd64"},
+			{Key: MicrosandboxCheckRunnerVersion, Status: MicrosandboxCheckPassed, Version: RunnerVersionMicrosandbox},
+			{Key: MicrosandboxCheckKVM, Status: MicrosandboxCheckPassed},
+			{Key: MicrosandboxCheckRuntime, Status: MicrosandboxCheckFailed, Reason: "未安装 msb"},
+			{Key: MicrosandboxCheckDocker, Status: MicrosandboxCheckPassed, Version: "27.0"},
+		}}
 	for _, tc := range []struct {
 		name   string
 		runner Runner
 		want   bool
 	}{
-		{name: "online Linux with capability", runner: Runner{Status: "online", OS: "linux", MicrosandboxAvailable: true}, want: true},
-		{name: "old runner omits capability", runner: Runner{Status: "online", OS: "linux"}, want: false},
-		{name: "capability disabled", runner: Runner{Status: "online", OS: "linux", MicrosandboxAvailable: false}, want: false},
-		{name: "offline", runner: Runner{Status: "offline", OS: "linux", MicrosandboxAvailable: true}, want: false},
-		{name: "non Linux", runner: Runner{Status: "online", OS: "darwin", MicrosandboxAvailable: true}, want: false},
+		{name: "online Linux with passing readiness report", runner: Runner{Status: "online", OS: "linux", RunnerVersion: RunnerVersionMicrosandbox, MicrosandboxAvailable: true, MicrosandboxReadiness: passing}, want: true},
+		{name: "old runner omits capability", runner: Runner{Status: "online", OS: "linux", MicrosandboxAvailable: true}, want: false},
+		{name: "boolean only without a report", runner: Runner{Status: "online", OS: "linux", RunnerVersion: RunnerVersionMicrosandbox, MicrosandboxAvailable: true}, want: false},
+		{name: "failing readiness report", runner: Runner{Status: "online", OS: "linux", RunnerVersion: RunnerVersionMicrosandbox, MicrosandboxReadiness: failing}, want: false},
+		{name: "offline", runner: Runner{Status: "offline", OS: "linux", RunnerVersion: RunnerVersionMicrosandbox, MicrosandboxReadiness: passing}, want: false},
+		{name: "non Linux", runner: Runner{Status: "online", OS: "darwin", RunnerVersion: RunnerVersionMicrosandbox, MicrosandboxReadiness: passing}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.runner.SupportsMicrosandbox(); got != tc.want {

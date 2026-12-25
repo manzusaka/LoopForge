@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -204,6 +206,11 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		profile, err = e.repo.ConversationSandbox(executionContext.ProjectID, wf.SandboxProfileID)
 	case autoAssign:
 		candidates, profile, sandboxSelection, err = e.prepareAutoAssign(ctx, wf, executionContext, repositories, input, false)
+		var admission *MicrosandboxAdmissionError
+		if errors.As(err, &admission) {
+			fields := map[string]any{"issues": admission.Issues}
+			return domain.Run{}, apperr.New(apperr.Conflict, admission.Message).With("code", admission.Code).With("issues", fields["issues"])
+		}
 	case wf.AutoSelectSandbox:
 		profile, sandboxSelection, err = e.selectSOPSandbox(ctx, wf, &executionContext, repositories, input, workspaceSandboxID, false)
 	default:
@@ -227,6 +234,20 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		}
 		if !compatible {
 			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)
+		}
+	}
+	// An explicitly targeted Microsandbox machine is rejected synchronously
+	// when it is offline, outdated, unsupported or not ready: a pinned run
+	// never transfers to another machine and never silently waits.
+	if profile.Driver == domain.SandboxDriverMicrosandbox && executionContext.ExecutionRunnerID != "" &&
+		executionContext.ExecutionPool != domain.ExecutionPoolProjectAuto {
+		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
+		if reasons := MicrosandboxUnavailableReasons(runner, time.Now()); len(reasons) > 0 {
+			machine := cmp.Or(runner.Name, runner.ID, executionContext.ExecutionRunnerID)
+			return domain.Run{}, apperr.Newf(apperr.Conflict,
+				"无法启动 Microsandbox：指定的执行机器 %s %s。系统不会转移到其他机器，修复后重试。",
+				machine, strings.Join(reasons, "；")).
+				With("code", "microsandbox_unavailable").With("machine", machine)
 		}
 	}
 	if err := e.requireRunnerSandboxVersion(executionContext.ExecutionRunnerID, profile); err != nil {

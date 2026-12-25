@@ -123,6 +123,16 @@ func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerW
 	if request.Operation == domain.RunnerWorkspaceOperationRootSettings {
 		return d.workspaceRootSettings(ctx, request.WorkspaceRootSettings)
 	}
+	// A manual readiness refresh is a read-only probe round like the
+	// maintenance operations: it never touches the workspace root or the
+	// running tasks, so it dispatches before the root check.
+	if request.Operation == domain.RunnerWorkspaceOperationReadiness {
+		report, err := runtime.RunReadiness(ctx)
+		if err != nil {
+			return domain.RunnerWorkspaceResponse{Status: http.StatusInternalServerError, Error: err.Error()}
+		}
+		return runnerWorkspacePayload(report)
+	}
 	ctx = d.withDockerRunnerHelperWait(ctx)
 	ctx = gitwork.WithSSHKnownHosts(ctx, request.GitSSHKnownHosts)
 	if request.Operation == domain.RunnerWorkspaceOperationConversationCLI {

@@ -10,6 +10,14 @@ const (
 	RunRecoveryMissingResult      = "missing_node_result"
 	RunRecoveryRepositoryMismatch = "repository_snapshot_mismatch"
 	RunRecoveryRetryDecision      = "retry_decision_required"
+	// RunRecoverySandboxNotReady: the runner's pre-launch readiness recheck
+	// rejected the Microsandbox VM. The node never retried on the same
+	// machine; auto-assignment may rebind via the unbound requeue path.
+	RunRecoverySandboxNotReady = "sandbox_not_ready"
+	// RunRecoverySandboxResourcesExhausted: the host lacked physical memory or
+	// KVM capacity for the actual VM launch. Terminal failure: no retry, no
+	// automatic machine switch, no sandbox downgrade.
+	RunRecoverySandboxResourcesExhausted = "sandbox_resources_exhausted"
 )
 
 type runRecoveryError struct {

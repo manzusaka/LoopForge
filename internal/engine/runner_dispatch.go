@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -378,12 +379,83 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 		if final.ExitCode != nil {
 			msg = fmt.Sprintf("%s (exit %d)", msg, *final.ExitCode)
 		}
-		return "", explainGitAuthFailure(runnerNodeError(final.Outputs, msg), strings.TrimSpace(sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token) != "")
+		err := explainGitAuthFailure(runnerNodeError(final.Outputs, msg), strings.TrimSpace(sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token) != "")
+		if state := domain.RunRecoveryForError(err); state == domain.RunRecoverySandboxNotReady || state == domain.RunRecoverySandboxResourcesExhausted {
+			if rebound := e.recordMicrosandboxLaunchFailure(run, runnerID, state, msg); rebound {
+				return "", errRunnerRebound
+			}
+		}
+		return "", err
 	case domain.RunnerTaskCanceled:
 		return "", errors.New("runner task canceled")
 	default:
 		return "", fmt.Errorf("runner task ended in unexpected state %q", final.Status)
 	}
+}
+
+// errRunnerRebound marks a run that returned to the elastic queue after its
+// machine failed the pre-launch readiness recheck. The node execution stops
+// without failing: the queued run continues through promotion on a candidate
+// that passes its own recheck.
+var errRunnerRebound = errors.New("run re-queued after pre-launch sandbox recheck failure")
+
+// recordMicrosandboxLaunchFailure persists the user-facing launch-failure
+// event and, for elastic auto-assigned runs that have not produced any work,
+// returns them to the queue with the failed machine excluded. Pinned runs and
+// runs whose VM already started (resource exhaustion) never rebind.
+func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, state, detail string) bool {
+	machine := e.runnerDisplayName(runnerID)
+	message := fmt.Sprintf("执行机器 %s Microsandbox 启动前复检未通过：%s。请修复后重试", machine, detail)
+	if state == domain.RunRecoverySandboxResourcesExhausted {
+		occupied, limit := e.runnerRunOccupancy(runnerID)
+		message = fmt.Sprintf("执行机器 %s 物理资源不足：当前并发 %d / %s（未超上限），%s。已直接停止，未重试、未切换机器、未降级。",
+			machine, occupied, occupancyLimit(limit), detail)
+	}
+	_ = e.repo.AppendRunEvent(run.ID, domain.RunEventLaunchFailed, message, state)
+	if state != domain.RunRecoverySandboxNotReady {
+		return false
+	}
+	ec := run.ExecutionContext
+	if ec.ExecutionPool != domain.ExecutionPoolProjectAuto || ec.WorkflowRunnerPinned || run.IsWorkspace() {
+		return false
+	}
+	requeued, err := e.repo.RequeueAutoRunAfterLaunchFailure(run.ID, runnerID, detail, time.Now().UTC())
+	if err != nil {
+		log.Printf("requeue after launch failure: %v", err)
+	}
+	if err != nil || !requeued {
+		return false
+	}
+	e.publish(run.ID)
+	e.PromoteQueuedRunsAsync()
+	return true
+}
+
+func occupancyLimit(limit int) string {
+	if limit <= 0 {
+		return "不限制"
+	}
+	return fmt.Sprintf("%d", limit)
+}
+
+// runnerRunOccupancy reads the machine's current occupied/limit counters for
+// the resource-exhaustion message. Missing snapshots render zeros.
+func (e *Engine) runnerRunOccupancy(runnerID string) (int, int) {
+	loads, err := e.repo.LoadSnapshots([]string{runnerID})
+	if err != nil {
+		return 0, 0
+	}
+	load := loads[runnerID]
+	runner, _ := e.repo.Runner(runnerID)
+	return load.OccupiedRuns, runner.RunLimit
+}
+
+// runnerDisplayName resolves a machine label for user-facing messages.
+func (e *Engine) runnerDisplayName(runnerID string) string {
+	if runner, ok := e.repo.Runner(runnerID); ok && runner.Name != "" {
+		return runner.Name
+	}
+	return runnerID
 }
 
 func runnerNodeError(outputs *domain.RunnerTaskOutputs, message string) error {

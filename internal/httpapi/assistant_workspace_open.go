@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
+	"agentflow/internal/apperr"
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
 	"agentflow/internal/locale"
@@ -619,6 +621,20 @@ func (h *agentToolGateway) startConversationWorkspace(s *AgentToolSession, conv 
 	}
 	title := "对话工作区：" + truncateRunes(sandbox.Name, 80)
 	target := conv.Execution()
+	// A conversation is pinned to its machine: an unavailable Microsandbox
+	// target fails synchronously here — no cross-machine waiting, no silent
+	// downgrade to Docker or lightweight isolation.
+	if conversationSandboxKind(sandbox) == domain.SandboxDriverMicrosandbox {
+		if target.RunnerID == "" {
+			if !h.engine.LocalExecutionEnabled() || !assistantMicrosandboxPlatformAvailable() {
+				return domain.Run{}, microsandboxWorkspaceError("平台执行机器", "平台当前不支持 Microsandbox（仅限开启 KVM 的 Linux 执行机器），请等待检测通过或更换环境")
+			}
+		} else if runner, ok := h.repo.Runner(target.RunnerID); !ok {
+			return domain.Run{}, microsandboxWorkspaceError("未知执行机器", "绑定的执行机器不存在，请重新选择执行机器")
+		} else if message := engine.MicrosandboxUnavailableMessage(runner, time.Now()); message != "" {
+			return domain.Run{}, apperr.New(apperr.Conflict, message).With("code", "microsandbox_unavailable").With("machine", cmp.Or(runner.Name, runner.ID))
+		}
+	}
 	return h.engine.StartConversationWorkspace(title, domain.TelemetryContext{
 		ProjectID: s.ProjectID, ResponsibleUserID: s.UserID,
 		ExecutionPinned: true, ExecutionMode: target.Pool, ExecutionRunnerID: target.RunnerID,
@@ -635,4 +651,12 @@ func truncateJSONForTool(raw string, limit int) string {
 
 func repositoryRunContext(r domain.Repository) domain.RepositoryContext {
 	return domain.RepositoryContext{RepositoryID: r.ID, Provider: r.Provider, Name: r.Name, GongfengProjectID: r.GongfengProjectID, WebURL: r.WebURL, CloneURL: r.CloneURL, BaseBranch: r.DefaultBranch, DefaultBranch: r.DefaultBranch, LocalPath: r.LocalPath, PipelineProjectID: r.PipelineProjectID, PipelineDefID: r.PipelineDefID, PipelineURLPattern: r.PipelineURLPattern}
+}
+
+// microsandboxWorkspaceError is the synchronous admission failure surfaced to
+// the chat. It carries a stable code so the frontend renders the message as a
+// chat error without string matching on the text.
+func microsandboxWorkspaceError(machine, reason string) error {
+	return apperr.Newf(apperr.Conflict, "无法启动 Microsandbox：绑定的执行机器 %s %s。系统不会降级为 Docker 或系统轻量隔离，修复后重试。", machine, reason).
+		With("code", "microsandbox_unavailable").With("machine", machine)
 }

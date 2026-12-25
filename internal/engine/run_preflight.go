@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"agentflow/internal/apperr"
 	"agentflow/internal/domain"
@@ -29,7 +30,32 @@ type SOPRunPreflight struct {
 	RequirementChecks []SOPRequirementCheck    `json:"requirementChecks,omitempty"`
 	Warnings          []string                 `json:"warnings,omitempty"`
 	Blocker           string                   `json:"blocker,omitempty"`
+	// Issues carries structured, machine-attributable preflight problems
+	// (Microsandbox readiness). Blocker stays as the first blocker summary.
+	Issues []PreflightIssue `json:"issues,omitempty"`
 }
+
+// PreflightIssue is one machine-attributable preflight problem. Blocker
+// issues render expanded by default; warnings stay collapsed.
+type PreflightIssue struct {
+	Severity    string `json:"severity"` // blocker | warning
+	Code        string `json:"code,omitempty"`
+	MachineID   string `json:"machineId,omitempty"`
+	MachineName string `json:"machineName,omitempty"`
+	Message     string `json:"message"`
+	Fix         string `json:"fix,omitempty"`
+}
+
+// MicrosandboxAdmissionError reports a synchronous Microsandbox admission
+// rejection with per-machine detail. Starts map it to an apperr conflict;
+// preflights surface its issues instead of a bare error.
+type MicrosandboxAdmissionError struct {
+	Code    string
+	Message string
+	Issues  []PreflightIssue
+}
+
+func (e *MicrosandboxAdmissionError) Error() string { return e.Message }
 
 type SOPPreflightStep struct {
 	ID       string                  `json:"id"`
@@ -188,6 +214,14 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 			err = fmt.Errorf(lang.Text("沙箱 %q 已不可用，请在流程设置中选择可用沙箱", "Sandbox %q is unavailable. Select an available sandbox in the LOOP settings."), wf.SandboxProfileID)
 		}
 	}
+	var admission *MicrosandboxAdmissionError
+	if errors.As(err, &admission) {
+		// Machine-attributable blockers are preflight output, not a failure of
+		// the preflight itself: the panel expands them per machine.
+		out.Blocker = admission.Message
+		out.Issues = admission.Issues
+		return out, nil
+	}
 	if err != nil {
 		return out, err
 	}
@@ -219,7 +253,21 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 		}
 		switch {
 		case profile.Driver == domain.SandboxDriverMicrosandbox && !runner.SupportsMicrosandbox():
-			return out, fmt.Errorf(lang.Text("所选执行机器不支持沙箱「%s」", "The selected runner does not support sandbox %q."), out.Sandbox)
+			// Pinned Microsandbox machines are reported as an expandable
+			// blocker with the concrete readiness reason, not a bare error.
+			reasons := MicrosandboxUnavailableReasons(runner, time.Now())
+			if len(reasons) == 0 {
+				reasons = []string{lang.Text("不支持该沙箱", "does not support this sandbox")}
+			}
+			machine := cmp.Or(runner.Name, runner.ID)
+			out.Blocker = fmt.Sprintf("指定的执行机器 %s 无法运行 Microsandbox：%s", machine, strings.Join(reasons, "；"))
+			out.Issues = append(out.Issues, PreflightIssue{
+				Severity: "blocker", Code: "microsandbox_runner_unavailable",
+				MachineID: runner.ID, MachineName: machine,
+				Message: out.Blocker,
+				Fix:     lang.Text("按原因修复机器依赖后重试", "Repair the machine per the reason and retry."),
+			})
+			return out, nil
 		case profile.Driver != domain.SandboxDriverDocker && profile.Driver != domain.SandboxDriverMicrosandbox && !runner.SupportsNativeSandbox(profile.Driver):
 			return out, fmt.Errorf(lang.Text("所选执行机器不支持沙箱「%s」", "The selected runner does not support sandbox %q."), out.Sandbox)
 		}

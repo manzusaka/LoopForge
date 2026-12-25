@@ -1238,6 +1238,11 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if err == nil {
 		outputs, err = trackReplayedOutputs(outputs, current, effectiveNode)
 	}
+	if errors.Is(err, errRunnerRebound) {
+		// The run returned to the elastic queue after its machine failed the
+		// pre-launch recheck. Nothing failed here: promotion rebinds it.
+		return
+	}
 	if err != nil {
 		failNode(err, nodeRejects(node))
 		return

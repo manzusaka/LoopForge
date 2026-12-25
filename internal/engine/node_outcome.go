@@ -142,6 +142,14 @@ func shouldRetryFailedAttempt(node domain.WorkflowNode, attempt int, err error) 
 		errors.Is(err, errSOPArtifactWrite) || errors.Is(err, errNodeArtifactCommit) || isArtifactHandoffFailure(err) {
 		return false
 	}
+	// A machine that cannot start the sandbox (dependencies broken or physical
+	// resources exhausted) must not burn retry attempts in the same place:
+	// auto-assignment rebinds before the VM starts, everything else needs a
+	// human to repair the machine.
+	switch domain.RunRecoveryForError(err) {
+	case domain.RunRecoverySandboxNotReady, domain.RunRecoverySandboxResourcesExhausted:
+		return false
+	}
 	if err != nil && (isMaxTurnsErr(err) || strings.Contains(err.Error(), "verification ") || runtime.IsCwdMountFailure(err)) {
 		return false
 	}

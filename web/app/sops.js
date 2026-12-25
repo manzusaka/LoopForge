@@ -275,8 +275,17 @@ function workflowReadinessDetails(workflow,check){
     return `<li>${escapeHTML([workflowStepLabel(step),step.role,executor,status,credentialLabel(step.executor)].filter(Boolean).join(' · '))}</li>`;
   });
   const pending=warnings.length||requirements.some(row=>row.status!=='configured')||!check.responsibleUser;
+  const issues=check.issues||[];
+  // Blocker issues (Microsandbox readiness per machine) expand by default so
+  // the reason and its fix are visible without an extra click.
+  const issueBlock=issues.length?`<div class="sop-readiness-issues">${issues.map(issue=>{
+    const blocker=issue.severity==='blocker';
+    const item=`<li class="msb-issue-row"><b>${escapeHTML(issue.machineName||lfT('执行机器','Machine'))}</b><span>${escapeHTML(issue.message)}</span>${issue.fix?`<small>${escapeHTML(issue.fix)}</small>`:''}</li>`;
+    return blocker?`<details class="msb-issue-blocker" open><summary>${lfT('阻塞项','Blocker')}${issue.machineName?` · ${escapeHTML(issue.machineName)}`:''}</summary><ul>${item}</ul></details>`:`<ul class="msb-issue-warnings">${item}</ul>`;
+  }).join('')}</div>`:'';
   return `${check.blocker?`<p class="sop-readiness-blocker"><b>${lfT('无法启动','Cannot start')}</b> ${escapeHTML(check.blocker)}</p>`:`<p><b>${pending?lfT('可以发起，仍有条件待核对','Can start with conditions to verify'):lfT('已通过运行前配置检查','Pre-run configuration check passed')}</b></p>`}
     <dl>${rows.map(([label,value])=>`<div><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(value)}</dd></div>`).join('')}</dl>
+    ${issueBlock}
     ${[...executors,...declared].length?`<ul class="sop-readiness-dependencies">${[...executors,...declared].join('')}</ul>`:''}
     ${warnings.length?`<ul>${warnings.map(warning=>`<li>${escapeHTML(warning)}</li>`).join('')}</ul>`:''}
     ${stepDetails.length?`<details class="sop-readiness-roles"><summary>${lfT('各步骤的角色与执行器','Roles and executors by step')}</summary><ul>${stepDetails.join('')}</ul></details>`:''}`;

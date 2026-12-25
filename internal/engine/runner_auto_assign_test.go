@@ -177,6 +177,9 @@ func (f autoAssignFixture) sweepAt(at time.Time) {
 	eval.CheckAutoRunReachable = func(run domain.Run, _ time.Time) string {
 		return f.e.checkAutoRunReachable(run, at)
 	}
+	eval.CheckPinnedRunReachable = func(run domain.Run, runner *domain.Runner, _ time.Time) string {
+		return f.e.checkPinnedRunReachable(run, runner, at)
+	}
 	if _, err := f.s.PromoteQueuedRunsWithAuto(eval); err != nil {
 		f.t.Fatal(err)
 	}

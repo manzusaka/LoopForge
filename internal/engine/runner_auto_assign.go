@@ -218,9 +218,83 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 		platformAdded = platformAdded || !candidate.shared
 	}
 	if len(compatible) == 0 {
+		if profile.Driver == domain.SandboxDriverMicrosandbox {
+			if err := e.microsandboxNoReadyRunnerError(ec); err != nil {
+				return nil, profile, "", err
+			}
+		}
 		return nil, profile, "", fmt.Errorf("没有在线执行机器支持此 LOOP 的沙箱 %s（%s），请启用兼容的沙箱或执行机器", profile.ID, profile.Driver)
 	}
 	return compatible, profile, selection, nil
+}
+
+// microsandboxNoReadyRunnerError rejects a Microsandbox LOOP with one blocker
+// per candidate machine, offline machines included, so the user sees every
+// reason instead of a generic "no machine" error.
+func (e *Engine) microsandboxNoReadyRunnerError(ec domain.TelemetryContext) error {
+	now := time.Now()
+	issues := e.microsandboxSummaryIssues(ec, now)
+	if len(issues) == 0 {
+		return nil
+	}
+	messages := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		messages = append(messages, issue.Message)
+	}
+	return &MicrosandboxAdmissionError{
+		Code:    "microsandbox_no_ready_runner",
+		Message: "项目内没有在线且 Microsandbox 就绪的执行机器：" + strings.Join(messages, "；"),
+		Issues:  issues,
+	}
+}
+
+// microsandboxSummaryIssues enumerates every machine the run may use —
+// platform execution included, offline machines included — and reports one
+// blocker per machine with its concrete readiness reason.
+func (e *Engine) microsandboxSummaryIssues(ec domain.TelemetryContext, now time.Time) []PreflightIssue {
+	var issues []PreflightIssue
+	seen := map[string]bool{}
+	add := func(runner domain.Runner, platform bool) {
+		id, name := runner.ID, cmp.Or(runner.Name, runner.ID)
+		if platform {
+			id, name = "", "平台执行机器"
+		}
+		if seen[id] || (id == "" && seen[""]) {
+			return
+		}
+		seen[id] = true
+		var reasons []string
+		if platform {
+			if !microsandboxPlatformAvailable() {
+				reasons = []string{"平台当前不支持 Microsandbox（仅限开启 KVM 的 Linux x86_64/arm64 执行机器）"}
+			}
+		} else {
+			reasons = microsandboxUnavailableReasons(runner, now)
+		}
+		if len(reasons) == 0 {
+			return
+		}
+		issues = append(issues, PreflightIssue{
+			Severity: "blocker", Code: "microsandbox_runner_unavailable",
+			MachineID: id, MachineName: name,
+			Message: name + "：" + strings.Join(reasons, "；"),
+			Fix:     "按原因修复机器依赖后重试",
+		})
+	}
+	if pool := e.platformAutoCandidates(ec.ProjectID, true); len(pool) > 0 || e.localPlatformOnline() {
+		for _, candidate := range pool {
+			add(candidate.runner, true)
+		}
+		if e.localPlatformOnline() {
+			add(domain.Runner{}, true)
+		}
+	}
+	for _, view := range e.repo.RunnersForUser(ec.ResponsibleUserID, ec.ProjectID) {
+		if view.CanUseInProject {
+			add(view.Runner, false)
+		}
+	}
+	return issues
 }
 
 func rankAutoAssignCandidates(candidates []autoAssignCandidate, loads map[string]domain.RunnerLoad, platformLimit int) []autoAssignCandidate {
@@ -280,12 +354,31 @@ func (e *Engine) autoAssignPlan(run domain.Run, target string, runner *domain.Ru
 		message = "已自动分配至执行机器 " + cmp.Or(runner.Name, runner.ID)
 	}
 	for _, candidate := range candidates {
-		if candidate.bucket() == target && e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) == nil &&
+		if candidate.bucket() == target && !runnerExcluded(run, candidate) &&
+			e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) == nil &&
 			e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) {
 			return repo.AutoAssignPlan{ExecutionContext: candidate.bind(ec), ExecutorDefaults: candidate.executorDefaults, EventMessage: message}, true
 		}
 	}
 	return repo.AutoAssignPlan{}, false
+}
+
+// runnerExcluded reports whether a machine failed this run's pre-launch
+// recheck before. Its report only re-enables it once it is newer than the
+// exclusion and passes every check again.
+func runnerExcluded(run domain.Run, candidate autoAssignCandidate) bool {
+	if candidate.runner.ID == "" {
+		return false
+	}
+	if !slices.Contains(run.ExecutionContext.ExcludedRunnerIDs, candidate.runner.ID) {
+		return false
+	}
+	excludedAt := run.ExecutionContext.ExcludedRunnerAt[candidate.runner.ID]
+	report := candidate.runner.MicrosandboxReadiness
+	if report == nil {
+		return true
+	}
+	return !(report.CheckedAt.After(excludedAt) && candidate.runner.SupportsMicrosandbox())
 }
 
 func (e *Engine) checkAutoRunReachable(run domain.Run, now time.Time) string {
@@ -296,7 +389,8 @@ func (e *Engine) checkAutoRunReachable(run domain.Run, now time.Time) string {
 	offline := false
 	graceStart := run.QueueEnteredAt
 	for _, candidate := range e.autoAssignCandidates(ec, true) {
-		if e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) != nil ||
+		if runnerExcluded(run, candidate) ||
+			e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) != nil ||
 			!e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) {
 			continue
 		}
@@ -350,10 +444,37 @@ func (e *Engine) validateAutoAssignBinding(run domain.Run) error {
 
 func (e *Engine) autoAssignEvaluator() *repo.AutoAssignEvaluator {
 	return &repo.AutoAssignEvaluator{
-		EvaluateAutoRun:       e.autoAssignPlan,
-		CheckAutoRunReachable: e.checkAutoRunReachable,
-		OnAutoRunFailed:       e.publish,
+		EvaluateAutoRun:         e.autoAssignPlan,
+		CheckAutoRunReachable:   e.checkAutoRunReachable,
+		CheckPinnedRunReachable: e.checkPinnedRunReachable,
+		OnAutoRunFailed:         e.publish,
 	}
+}
+
+// checkPinnedRunReachable evaluates a queued run waiting on one fixed machine.
+// The offline grace applies to every driver (the SPEC extends the existing
+// two-minute grace to pinned queues); a Microsandbox machine that is online
+// but no longer ready fails immediately instead of transferring elsewhere.
+func (e *Engine) checkPinnedRunReachable(run domain.Run, runner *domain.Runner, now time.Time) string {
+	if runner == nil {
+		return ""
+	}
+	name := cmp.Or(runner.Name, runner.ID)
+	if runner.Status != domain.RunnerStatusOnline {
+		if now.Sub(runnerOfflineSince(*runner)) > autoAssignOfflineGrace {
+			return fmt.Sprintf("执行机器 %s 已离线超过 2 分钟，排队任务已失败；机器恢复在线后请重新启动", name)
+		}
+		// Inside the grace period the machine may reconnect and the run is
+		// then promoted normally.
+		return ""
+	}
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil &&
+		snapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+		if reasons := microsandboxUnavailableReasons(*runner, now); len(reasons) > 0 {
+			return fmt.Sprintf("执行机器 %s Microsandbox 依赖失效：%s，请修复后重试", name, strings.Join(reasons, "；"))
+		}
+	}
+	return ""
 }
 
 func (e *Engine) promoteQueuedRuns() {

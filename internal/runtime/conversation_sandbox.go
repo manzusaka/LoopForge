@@ -29,6 +29,12 @@ func ConfigureConversationSandbox(ctx context.Context, sandbox Sandbox, root str
 	if p, ok := unwrapSandbox(sandbox).(*processSandbox); ok {
 		return configureProcessConversationSandbox(p, root)
 	}
+	if _, ok := unwrapSandbox(sandbox).(*msbSandbox); ok {
+		// The conversation HOME lives inside the workspace the VM already
+		// mounts at /workspace; no mount rebuild or recreation is possible or
+		// needed for Microsandbox sandboxes.
+		return nil
+	}
 	s, ok := unwrapSandbox(sandbox).(*dockerSandbox)
 	if !ok {
 		return fmt.Errorf("对话工作区只支持 Docker 或 native 沙箱")
@@ -158,6 +164,12 @@ func ensureConversationCLI(ctx context.Context, sandbox Sandbox, provider, home 
 		// A native workspace runs the execution machine's own CLI, matching
 		// how the platform mode resolves host binaries.
 		return resolveNativeConversationBinary(provider)
+	}
+	if s, ok := unwrapSandbox(sandbox).(*msbSandbox); ok {
+		// FR-002 keeps the conversation path minimal: a preset image with the
+		// CLI is reused; on-demand installation is FR-003 scope and never
+		// falls back to the host CLI.
+		return ensureMsbCLI(ctx, s, provider)
 	}
 	s, ok := unwrapSandbox(sandbox).(*dockerSandbox)
 	if !ok {
@@ -336,4 +348,30 @@ func conversationSetupOutput(output []byte) string {
 		output = output[len(output)-3000:]
 	}
 	return strings.TrimSpace(string(output))
+}
+
+// ensureMsbCLI probes the Microsandbox VM for a preinstalled conversation CLI.
+// Installing one on demand inside the image is FR-003 scope; falling back to
+// the host CLI would break the VM isolation boundary, so it fails closed.
+func ensureMsbCLI(ctx context.Context, s *msbSandbox, provider string) (string, error) {
+	if err := s.ensureStarted(ctx); err != nil {
+		return "", err
+	}
+	binary, err := s.binary()
+	if err != nil {
+		return "", err
+	}
+	cli := conversationBinary(provider)
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(probeCtx, binary, "exec", s.name, "--no-tty", "-w", "/workspace", "--",
+		"sh", "-c", "command -v \"$1\"", "probe", cli).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Microsandbox 镜像未预装 CLI %s；请在镜像中预装该 CLI 后重试（按需安装属于后续需求，不会回退宿主机 CLI）", provider)
+	}
+	path := strings.TrimSpace(string(output))
+	if path == "" || strings.ContainsAny(path, "\r\n") {
+		return "", fmt.Errorf("Microsandbox 镜像未返回 CLI %s 的可执行文件路径", provider)
+	}
+	return path, nil
 }
