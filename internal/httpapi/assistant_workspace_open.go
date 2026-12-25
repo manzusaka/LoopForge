@@ -499,6 +499,15 @@ func (h *agentToolGateway) bindConversationWorkspace(ctx context.Context, s *Age
 		if wanted == "" {
 			wanted = choice.SandboxID
 		}
+		if strings.TrimSpace(s.SandboxProfileID) == "" && choice.SandboxID != "" {
+			// A model-selected environment must still be in the live, compatibility-
+			// filtered shortlist, including when it names an earlier workspace.
+			// A user's fixed choice is intentionally not filtered.
+			choices, _ := h.conversationSandboxChoices(s)
+			if !slices.ContainsFunc(choices, func(profile domain.SandboxProfile) bool { return profile.ID == wanted }) {
+				return binding, fmt.Errorf("所选运行环境 %s 不在当前对话的可用候选中", wanted)
+			}
+		}
 		reuse := false
 		if s.workspaceRunID != "" {
 			run, ok := h.repo.RunState(s.workspaceRunID)
@@ -514,14 +523,6 @@ func (h *agentToolGateway) bindConversationWorkspace(ctx context.Context, s *Age
 			// that workspace, with the repositories it already cloned.
 			if run, ok := h.ownConversationWorkspace(conv, s.ProjectID, wanted); ok {
 				binding.Run, reuse = run, true
-			}
-		}
-		if !reuse && strings.TrimSpace(s.SandboxProfileID) == "" && choice.SandboxID != "" {
-			// A model-selected environment must still be in the live, compatibility-
-			// filtered shortlist. A user's fixed choice is intentionally not filtered.
-			choices, _ := h.conversationSandboxChoices(s)
-			if !slices.ContainsFunc(choices, func(profile domain.SandboxProfile) bool { return profile.ID == wanted }) {
-				return binding, fmt.Errorf("所选运行环境 %s 不在当前对话的可用候选中", wanted)
 			}
 		}
 		if !reuse {

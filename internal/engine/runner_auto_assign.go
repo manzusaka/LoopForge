@@ -139,7 +139,9 @@ func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) 
 	case domain.SandboxDriverDocker:
 		return true
 	case domain.SandboxDriverMicrosandbox:
-		return c.runner.SupportsMicrosandbox()
+		// A heartbeat may revoke capability after this candidate was assembled.
+		current, ok := e.repo.Runner(c.runner.ID)
+		return ok && current.SupportsMicrosandbox()
 	default:
 		return c.runner.SupportsNativeSandbox(driver)
 	}

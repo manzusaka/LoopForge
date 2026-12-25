@@ -144,7 +144,7 @@ func TestRepositoryMicrosandboxPreferenceFallsBackOnlyForCompatibility(t *testin
 		return ""
 	}
 	selected, source, err := e.selectSOPSandboxForTargets(context.Background(), wf, ec, repositories, "", "", func(domain.SandboxProfile) bool { return true }, nil, false)
-	if err != nil || selected.ID != micro.ID || !strings.Contains(source, "仓库首选") {
+	if err != nil || selected.ID != micro.ID || !strings.Contains(source, "仓库首选") || !strings.Contains(source, domain.SandboxDriverMicrosandbox) {
 		t.Fatalf("compatible preference = %q, %q, %v", selected.ID, source, err)
 	}
 
@@ -169,6 +169,33 @@ func TestRepositoryMicrosandboxPreferenceFallsBackOnlyForCompatibility(t *testin
 	}
 	if _, source, err := e.selectSOPSandboxForTargets(context.Background(), wf, ec, repositories, "", "", func(domain.SandboxProfile) bool { return true }, nil, false); err == nil || strings.Contains(source, "已回退") {
 		t.Fatalf("deleted preference must retain reference error semantics: source=%q err=%v", source, err)
+	}
+}
+
+func TestSOPSelectionRechecksLiveMicrosandboxRunnerCapability(t *testing.T) {
+	e, store := retryEngine(t)
+	micro := domain.SandboxProfile{ID: "live-recheck-micro", Name: "Live Recheck Micro", ProjectID: "platform", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine"}}
+	if err := store.PutSandbox(micro); err != nil {
+		t.Fatal(err)
+	}
+	runner := domain.Runner{ID: "live-recheck-runner", Status: "online", OS: "linux", MicrosandboxAvailable: true}
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string {
+		runner.MicrosandboxAvailable = false
+		if err := store.PutRunner(runner); err != nil {
+			t.Fatal(err)
+		}
+		return micro.ID
+	}
+	ec := domain.TelemetryContext{ProjectID: "platform", ExecutionRunnerID: runner.ID, ExecutionPinned: true}
+	selected, _, err := e.selectSOPSandbox(context.Background(), domain.WorkflowDefinition{ProjectID: "platform", AutoSelectSandbox: true}, &ec, nil, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.ID != repo.DefaultSandboxProfileID {
+		t.Fatalf("selection used a capability revoked during Agent selection: %+v", selected)
 	}
 }
 
@@ -254,8 +281,31 @@ func TestScheduledMicrosandboxOverrideFreezesRunSnapshot(t *testing.T) {
 	}
 }
 
+func TestCandidateMicrosandboxCompatibilityUsesLatestRunnerReport(t *testing.T) {
+	e, store := retryEngine(t)
+	runner := domain.Runner{ID: "candidate-live-runner", Status: "online", OS: "linux", MicrosandboxAvailable: true}
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	candidate := autoAssignCandidate{runner: runner}
+	runner.MicrosandboxAvailable = false
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if e.candidateSupportsSandbox(candidate, domain.SandboxDriverMicrosandbox) {
+		t.Fatal("auto assignment reused a stale Microsandbox capability report")
+	}
+	runner.MicrosandboxAvailable = true
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if !e.candidateSupportsSandbox(candidate, domain.SandboxDriverMicrosandbox) {
+		t.Fatal("auto assignment did not observe the restored capability report")
+	}
+}
+
 func TestCandidateSupportsMicrosandboxOnlyOnCompatibleTargets(t *testing.T) {
-	e, _ := retryEngine(t)
+	e, store := retryEngine(t)
 	for _, tc := range []struct {
 		name   string
 		runner domain.Runner
@@ -268,6 +318,9 @@ func TestCandidateSupportsMicrosandboxOnlyOnCompatibleTargets(t *testing.T) {
 		{name: "non Linux", runner: domain.Runner{ID: "runner", Status: "online", OS: "darwin", MicrosandboxAvailable: true}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if err := store.PutRunner(tc.runner); err != nil {
+				t.Fatal(err)
+			}
 			if got := e.candidateSupportsSandbox(autoAssignCandidate{runner: tc.runner}, domain.SandboxDriverMicrosandbox); got != tc.want {
 				t.Fatalf("candidateSupportsSandbox() = %v, want %v", got, tc.want)
 			}

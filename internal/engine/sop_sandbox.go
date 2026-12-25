@@ -41,7 +41,10 @@ type SOPSandboxCandidate struct {
 func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinition, ec *domain.TelemetryContext, repositories []domain.RepositoryContext, input, workspaceSandboxID string, preflight bool) (domain.SandboxProfile, string, error) {
 	runner, _ := e.repo.Runner(ec.ExecutionRunnerID)
 	nativeAvailable := runner.SupportsNativeSandbox
-	microsandboxAvailable := runner.SupportsMicrosandbox
+	microsandboxAvailable := func() bool {
+		current, ok := e.repo.Runner(ec.ExecutionRunnerID)
+		return ok && current.SupportsMicrosandbox()
+	}
 	dockerAvailable := true
 	var poolLabel string
 	if ec.ExecutionPool == domain.ExecutionModeCloud && !ec.ExecutionPinned && ec.ParentRunID == "" {
@@ -57,7 +60,8 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 			})
 		}
 		microsandboxAvailable = func() bool {
-			return slices.ContainsFunc(runners, func(runner domain.Runner) bool {
+			// Capability may be revoked by a heartbeat while the Agent decides.
+			return slices.ContainsFunc(e.eligiblePoolRunners(poolLabel), func(runner domain.Runner) bool {
 				return sopMicrosandboxRunnerSupports(runner, wf, repositories)
 			})
 		}
@@ -112,7 +116,7 @@ func (e *Engine) selectSOPSandboxForTargets(ctx context.Context, wf domain.Workf
 			return domain.SandboxProfile{}, "", fmt.Errorf("当前执行机器或项目无法使用仓库首选沙箱 %q，请更新仓库配置或在 LOOP 中明确指定沙箱", preferred)
 		}
 		if supported(profile) && (bind == nil || bind(profile)) {
-			return profile, "使用仓库首选沙箱 " + profile.ID, nil
+			return profile, fmt.Sprintf("使用仓库首选沙箱 %s（%s）", profile.ID, profile.Driver), nil
 		}
 		if profile.Driver != domain.SandboxDriverMicrosandbox {
 			return domain.SandboxProfile{}, "", fmt.Errorf("当前执行机器或项目无法使用仓库首选沙箱 %q，请更新仓库配置或在 LOOP 中明确指定沙箱", preferred)

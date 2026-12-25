@@ -144,6 +144,24 @@ func TestConversationAgentCannotSelectFilteredMicrosandbox(t *testing.T) {
 	if after := len(h.repo.Runs()); after != before {
 		t.Fatalf("rejected Agent selection created a workspace: before=%d after=%d", before, after)
 	}
+
+	runner.MicrosandboxAvailable = true
+	if err := h.repo.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.bindConversationWorkspace(context.Background(), session, workspaceOpenChoice{SandboxID: micro.ID}); err != nil {
+		t.Fatalf("compatible Agent selection failed: %v", err)
+	}
+	runner.MicrosandboxAvailable = false
+	if err := h.repo.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.bindConversationWorkspace(context.Background(), session, workspaceOpenChoice{SandboxID: micro.ID}); err == nil {
+		t.Fatal("Agent reused an existing workspace after its Microsandbox became incompatible")
+	}
+	if got := len(h.repo.Runs()); got != before+1 {
+		t.Fatalf("rejected workspace reuse changed run count: got=%d want=%d", got, before+1)
+	}
 }
 
 func TestSessionMicrosandboxSelectionAuthorizesPersonalAndLockedConversations(t *testing.T) {
