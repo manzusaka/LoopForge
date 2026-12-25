@@ -14,18 +14,25 @@ var ErrSharedScheduleReferences = errors.New("共享任务引用资产不可用"
 // sharedScheduleAssets resolves only the direct references of a shared
 // schedule. Nested dependencies remain owned by the referenced asset's
 // existing resolver and are intentionally not pinned into the schedule.
-func (r *CatalogRepo) sharedScheduleAssets(refs []domain.AssistantReference) ([]domain.SharedScheduleAsset, error) {
+func (r *CatalogRepo) sharedScheduleAssets(refs []domain.AssistantReference, sandboxProfileID string) ([]domain.SharedScheduleAsset, error) {
 	refs, err := r.directScheduleReferences(refs)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]domain.SharedScheduleAsset, 0, len(refs))
+	out := make([]domain.SharedScheduleAsset, 0, len(refs)+1)
 	for _, ref := range refs {
 		_, shared, found := r.sharedScheduleReference(ref)
 		if !found || !shared {
 			return nil, fmt.Errorf("%w：%s/%s 不存在或尚未共享", ErrSharedScheduleReferences, ref.Type, ref.ID)
 		}
 		out = append(out, domain.SharedScheduleAsset{Type: ref.Type, ID: ref.ID, ProjectID: ref.ProjectID})
+	}
+	if id := strings.TrimSpace(sandboxProfileID); id != "" {
+		profile, found := r.Sandbox(id)
+		if !found || !profile.Shared {
+			return nil, fmt.Errorf("%w：sandbox/%s 不存在或尚未共享", ErrSharedScheduleReferences, id)
+		}
+		out = append(out, domain.SharedScheduleAsset{Type: "sandbox", ID: profile.ID, ProjectID: profile.ProjectID})
 	}
 	return out, nil
 }
@@ -113,7 +120,7 @@ func (r *CatalogRepo) sharedScheduleReference(ref domain.AssistantReference) (do
 // version's direct references. Nested dependencies remain governed by the
 // referenced asset's own resolver.
 func (r *CatalogRepo) ValidateSharedScheduleAssets(v domain.SharedScheduleVersion) error {
-	assets, err := r.sharedScheduleAssets(v.References)
+	assets, err := r.sharedScheduleAssets(v.References, v.SandboxProfileID)
 	if err != nil {
 		return err
 	}
@@ -176,6 +183,22 @@ func (r *CatalogRepo) PreviewSharedSchedulePublish(jobID, projectID string) (dom
 		out.AlreadyShared = append(out.AlreadyShared, domain.SharedSchedulePublishAsset{
 			Type: typ, ID: id, Name: name,
 		})
+	}
+	if id := strings.TrimSpace(job.SandboxProfileID); id != "" {
+		profile, found := r.Sandbox(id)
+		switch {
+		case !found:
+			out.Blockers = append(out.Blockers, domain.SharedSchedulePublishBlocker{
+				Type: "sandbox", ID: id, Message: fmt.Sprintf("定时任务绑定的沙箱 %s 不存在", id),
+			})
+		case !profile.Shared:
+			out.Blockers = append(out.Blockers, domain.SharedSchedulePublishBlocker{
+				Type: "sandbox", ID: profile.ID, Name: profile.Name,
+				Message: fmt.Sprintf("定时任务绑定的沙箱「%s」尚未共享，请先共享该沙箱或清空沙箱覆盖", profile.Name),
+			})
+		default:
+			addAlready("sandbox", profile.ID, profile.Name)
+		}
 	}
 	collectPrivateAgent := func(agent domain.AgentDefinition, via string) {
 		if !agent.Shared {

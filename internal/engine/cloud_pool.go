@@ -259,6 +259,9 @@ func (e *Engine) bindPoolRunner(ctx context.Context, run domain.Run, nodeID stri
 	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; run.WorkflowSnapshot.AutoSelectSandbox && snapshot != nil && snapshot.Profile.Driver != domain.SandboxDriverDocker {
 		repositories := run.RepositoryContexts()
 		compatible = func(runner domain.Runner) bool {
+			if snapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+				return sopMicrosandboxRunnerSupports(runner, run.WorkflowSnapshot, repositories)
+			}
 			return sopNativeRunnerSupports(runner, snapshot.Profile.Driver, run.WorkflowSnapshot, repositories)
 		}
 	}

@@ -28,6 +28,7 @@ type SharedScheduleVersion struct {
 	Description       string                `json:"description"`
 	Prompt            string                `json:"prompt"`
 	References        []AssistantReference  `json:"references,omitempty"`
+	SandboxProfileID  string                `json:"sandboxProfileId,omitempty"`
 	Assets            []SharedScheduleAsset `json:"assets,omitempty"`
 	Model             string                `json:"model"`
 	Cron              string                `json:"cron"`

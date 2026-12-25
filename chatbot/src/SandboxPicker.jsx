@@ -4,19 +4,22 @@ import HarnessIcon from "./HarnessIcon";
 import { displayCopy, isEnglishUI, uiText } from "./display-copy.js";
 import "./sandbox-picker.css";
 
-const SANDBOX_KINDS = ["docker", "native"];
+const SANDBOX_KINDS = ["microsandbox", "docker", "native"];
 const SANDBOX_KIND_LABELS = {
+  microsandbox: "Microsandbox",
   docker: "Docker",
   native: "系统轻量隔离",
 };
 
 export function sandboxDriverPresentation(driver) {
+  if (driver === "microsandbox") return { label: SANDBOX_KIND_LABELS.microsandbox, icon: "sandbox-microvm" };
   if (driver === "" || driver === "docker") return { label: SANDBOX_KIND_LABELS.docker, icon: "sandbox-container" };
   if (["native", "seatbelt", "bwrap"].includes(driver)) return { label: SANDBOX_KIND_LABELS.native, icon: "sandbox-shield" };
   return { label: driver || "未知类型", icon: "terminal" };
 }
 
 function sandboxKind(sandbox) {
+  if (sandbox.driver === "microsandbox") return "microsandbox";
   return !sandbox.driver || sandbox.driver === "docker" ? "docker" : "native";
 }
 
@@ -36,7 +39,13 @@ export function conversationSandboxOptions(sandboxes, project, selected = "") {
     .sort((a, b) => SANDBOX_KINDS.indexOf(sandboxKind(a)) - SANDBOX_KINDS.indexOf(sandboxKind(b)));
   const options = [
     { value: "", label: "由 Agent 选择" },
-    ...available.map((s) => ({ value: s.id, label: sandboxDisplayName(s), kind: sandboxKind(s) })),
+    ...available.map((s) => ({
+      value: s.id,
+      label: sandboxDisplayName(s),
+      kind: sandboxKind(s),
+      section: SANDBOX_KIND_LABELS[sandboxKind(s)],
+      icon: sandboxDriverPresentation(s.driver).icon,
+    })),
   ];
   if (selected && !available.some((s) => s.id === selected)) {
     options.push({
@@ -59,7 +68,6 @@ export default function SandboxPicker({ chat, onCreate }) {
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
-  if (!chat.projectId) return null;
   if (chat.sandboxLocked) {
     return (
       <span
@@ -89,7 +97,8 @@ export default function SandboxPicker({ chat, onCreate }) {
       label: o.label,
       system: !o.value,
       description: o.value ? SANDBOX_KIND_LABELS[o.kind] : "按 AI 助手设置里倾向的沙箱和任务需要自动选择",
-      icon: o.value ? "terminal" : "folder",
+      section: o.section,
+      icon: o.value ? o.icon : "folder",
     }));
   return (
     <span className="menu-anchor sandbox-context" title={label} data-i18n-skip-attrs={named ? "title" : undefined}>

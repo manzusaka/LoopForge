@@ -185,6 +185,12 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		}
 	}
 	autoAssign := e.selectSOPExecutionTarget(&executionContext, !workspace)
+	// A schedule's explicit override is fixed before repository preference or
+	// Agent selection. The selected profile still uses the common snapshot path.
+	if override := strings.TrimSpace(executionContext.ScheduleSandboxProfileID); override != "" {
+		wf.AutoSelectSandbox = false
+		wf.SandboxProfileID = override
+	}
 	if len(wf.ProjectCredentialIDs) > 0 {
 		if _, err := e.ResolveRunProjectCredentialEnv(context.Background(), domain.Run{WorkflowSnapshot: wf, ExecutionContext: executionContext}); err != nil {
 			return domain.Run{}, err
@@ -215,7 +221,11 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	}
 	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverDocker {
 		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
-		if !runner.SupportsNativeSandbox(profile.Driver) {
+		compatible := runner.SupportsNativeSandbox(profile.Driver)
+		if profile.Driver == domain.SandboxDriverMicrosandbox {
+			compatible = runner.SupportsMicrosandbox()
+		}
+		if !compatible {
 			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)
 		}
 	}

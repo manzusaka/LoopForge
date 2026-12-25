@@ -2,7 +2,7 @@ import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
-import SandboxPicker, { conversationSandboxOptions } from "../src/SandboxPicker";
+import SandboxPicker, { conversationSandboxOptions, sandboxDriverPresentation } from "../src/SandboxPicker";
 
 const project = { id: "p" };
 const sandboxes = [
@@ -40,6 +40,43 @@ describe("conversation environment selection", () => {
     const options = conversationSandboxOptions(rows, project, "");
     expect(options.map((o) => o.value)).toEqual(["", "business", "shared", "light"]);
     expect(options.find((o) => o.value === "light")).toMatchObject({ kind: "native" });
+  });
+
+  test("groups Microsandbox before Docker and native with a distinct VM icon", () => {
+    const rows = [
+      { id: "light", name: "轻量沙箱", projectId: "p", driver: "native" },
+      { id: "micro", name: "KVM 环境", projectId: "p", driver: "microsandbox" },
+      ...sandboxes,
+    ];
+    const options = conversationSandboxOptions(rows, project, "");
+    expect(options.map((o) => o.value)).toEqual(["", "micro", "business", "shared", "light"]);
+    expect(options.find((o) => o.value === "micro")).toMatchObject({ kind: "microsandbox", section: "Microsandbox", icon: "sandbox-microvm" });
+    expect(options.find((o) => o.value === "business").section).toBe("Docker");
+    expect(options.find((o) => o.value === "light").section).toBe("系统轻量隔离");
+    expect(sandboxDriverPresentation("microsandbox")).toEqual({ label: "Microsandbox", icon: "sandbox-microvm" });
+  });
+
+  test("a personal conversation lists only shared sandboxes", () => {
+    const rows = [
+      { id: "shared-micro", name: "共享 Micro", shared: true, driver: "microsandbox" },
+      { id: "private-micro", name: "私有 Micro", projectId: "other", driver: "microsandbox" },
+    ];
+    expect(conversationSandboxOptions(rows, undefined).map((option) => option.value)).toEqual(["", "shared-micro"]);
+  });
+
+  test("search and keyboard selection keep Microsandbox accessible", async () => {
+    const select = vi.fn();
+    const rows = [{ id: "micro", name: "KVM 环境", projectId: "p", driver: "microsandbox" }, ...sandboxes];
+    render(<SandboxPicker chat={{ projectId: "p", projects: [project], sandboxes: rows, sandboxProfileId: "", selectSandbox: select }} />);
+    const trigger = screen.getByRole("button", { name: /^运行环境/ });
+    trigger.getBoundingClientRect = () => ({top:500,bottom:528,left:200,right:450,width:250,height:28});
+    const user = userEvent.setup();
+    await user.click(trigger);
+    await user.type(screen.getByRole("combobox"), "KVM");
+    expect(screen.getByRole("option", { name: /KVM 环境/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /PHP 业务环境/ })).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    expect(select).toHaveBeenCalledWith("micro");
   });
 
   test("keeps custom sandbox names while localizing the system Docker sandbox", () => {

@@ -41,7 +41,7 @@ function assetMetaHTML(a){
   }
   if(state.assetType==='sandboxes'){
     const driver=sandboxDriverOption(a.driver);meta.push(item('server',sandboxDriverLabel(driver)));
-    if(driver==='docker'&&a.dockerfile?.content){const lines=a.dockerfile.content.trimEnd().split('\n').length;meta.push(item('layers',lfT(`Dockerfile ${lines} 行`,`Dockerfile · ${lines} ${lines===1?'line':'lines'}`)))}
+    if(sandboxDockerRecipeDriver(driver)&&a.dockerfile?.content){const lines=a.dockerfile.content.trimEnd().split('\n').length;meta.push(item('layers',lfT(`Dockerfile ${lines} 行`,`Dockerfile · ${lines} ${lines===1?'line':'lines'}`)))}
   }
   const refs=assetReferenceNames(a).length;
   meta.push(item(assetRefIconName(),refs?lfT(`${refs} 个${assetRefKindLabel()}引用`,`Used by ${refs} ${assetRefKindLabelEn(refs)}`):'未被引用'));
@@ -353,10 +353,12 @@ function renderRuleSOPPicker(){
 function bindRuleGlobalPicker(a){const host=$('#ruleSOPPicker');if(!host)return;const known=new Set(ruleSOPChoices().map(w=>w.id));host.dataset.ids=JSON.stringify((Array.isArray(a.workflowIds)?a.workflowIds:[]).filter(id=>known.has(id)));const toggle=document.querySelector('#assetForm [name="global"]');const wrap=$('#ruleSOPPickerWrap');const sync=()=>{if(wrap)wrap.hidden=!(toggle&&toggle.checked)};if(toggle)toggle.onchange=sync;sync();renderRuleSOPPicker()}
 // seatbelt / bwrap are the per-OS forms of native; rows saved before the merge still carry them.
 // Rows saved as local before it was removed read as native.
-function sandboxDriverOption(driver){return ['seatbelt','bwrap','native','local'].includes(driver)?'native':'docker'}
-function sandboxDriverLabel(driver){return sandboxDriverOption(driver)==='native'?'系统轻量隔离':'Docker'}
+function sandboxDriverOption(driver){if(driver==='microsandbox')return 'microsandbox';return ['seatbelt','bwrap','native','local'].includes(driver)?'native':'docker'}
+function sandboxDockerRecipeDriver(driver){return ['docker','microsandbox'].includes(driver)}
+function sandboxDriverLabel(driver){const option=sandboxDriverOption(driver);return option==='native'?'系统轻量隔离':option==='microsandbox'?'Microsandbox':'Docker'}
 function syncSandboxDriverFields(select){
   const driver=select?.value||'docker';
+  if(driver==='microsandbox'&&select?.form?.elements.privileged)select.form.elements.privileged.checked=false;
   select?.form?.querySelectorAll('[data-sandbox-drivers]').forEach(fields=>{
     fields.hidden=!fields.dataset.sandboxDrivers.split(' ').includes(driver);
     fields.querySelectorAll('input,textarea').forEach(input=>{input.disabled=fields.hidden||select.disabled});
@@ -398,7 +400,7 @@ function sandboxSetupHTML(a){
     <div class="sandbox-env-grid">
       <div class="sandbox-field">
         ${assetFieldLabel('隔离方式','Docker 在 OCI 容器里执行；系统轻量隔离按执行机器的系统自动选择 seatbelt（macOS）或 bwrap（Linux），可以在用户的执行机器、云端 Runner 或平台本机上运行。')}
-        <select name="driver" class="asset-select" aria-label="隔离方式"><option value="docker" ${driver==='docker'?'selected':''}>${sandboxDriverLabel('docker')}</option><option value="native" ${driver==='native'?'selected':''}>${sandboxDriverLabel('native')}</option></select>
+        <select name="driver" class="asset-select" aria-label="隔离方式"><option value="docker" ${driver==='docker'?'selected':''}>${sandboxDriverLabel('docker')}</option><option value="microsandbox" ${driver==='microsandbox'?'selected':''}>${sandboxDriverLabel('microsandbox')}</option><option value="native" ${driver==='native'?'selected':''}>${sandboxDriverLabel('native')}</option></select>
       </div>
       <div class="sandbox-field">
         ${assetFieldLabel('工具链说明','Agent 自动选择沙箱时参考这些工具和版本。','assetSandboxToolchain')}
@@ -406,7 +408,7 @@ function sandboxSetupHTML(a){
       </div>
     </div>
   </section>
-  <section class="sandbox-card" data-sandbox-drivers="docker">
+  <section class="sandbox-card" data-sandbox-drivers="docker microsandbox">
     <div class="sandbox-card-head">
       <div><h3>容器构建与安全限制</h3><p>使用标准 Dockerfile 构建隔离镜像；内容相同的沙箱自动复用镜像缓存。</p></div>
     </div>
@@ -448,7 +450,7 @@ function sandboxSetupHTML(a){
           </div>
         </div>
         <div id="assetSandboxResourceHint" class="asset-field-hint">${lfT('留空使用执行机器配置。两处都配置上限时，较低值生效。存储上限作用于容器可写层，执行机器不支持时自动跳过。','Leave blank to inherit the execution machine settings. The lower configured limit applies. The storage limit covers the container writable layer and is skipped on unsupported machines.')}</div>
-        <div class="asset-switch-row">
+        <div class="asset-switch-row" data-sandbox-privileged data-sandbox-drivers="docker">
           <label for="assetPrivileged"><b>${lfT('特权模式','Privileged mode')}</b><small>容器可访问宿主机设备，需执行机器开启特权许可。</small></label>
           <span class="asset-switch-controls">
             <button type="button" class="field-help" aria-label="${lfT('特权模式说明','About privileged mode')}" title="${escapeHTML(privilegeHelp)}">?</button>
@@ -457,6 +459,15 @@ function sandboxSetupHTML(a){
         </div>
       </div>
     </details>
+  </section>
+  <section class="sandbox-card sandbox-native-card" data-sandbox-drivers="microsandbox">
+    <div class="sandbox-native-callout">
+      <span class="sandbox-native-icon" aria-hidden="true">${huiIcon('server')}</span>
+      <div>
+        <b>Microsandbox</b>
+        <p>${lfT('Microsandbox 在 Linux KVM 轻量虚拟机中运行独立内核，复用上方的 Dockerfile、构建上下文、安全与资源配置。需要在线且明确支持 Microsandbox 的执行机器；显式选择后不会自动降级为 Docker 或系统轻量隔离。存储上限在运行环境不支持时由执行适配跳过。','Microsandbox runs an independent kernel in a Linux KVM lightweight VM and reuses the Dockerfile, build context, security and resource settings above. It requires an online runner with explicit Microsandbox support. An explicit selection never falls back to Docker or native isolation. Storage limits are skipped when the execution environment does not support them.')}</p>
+      </div>
+    </div>
   </section>
   <section class="sandbox-card sandbox-native-card" data-sandbox-drivers="native">
     <div class="sandbox-native-callout">
@@ -911,11 +922,13 @@ async function saveAsset(e){e.preventDefault();const f=e.currentTarget,items=sta
   if(state.assetType==='sandboxes'){
     const driver=f.elements.driver.value;
     const sandbox={driver,toolchain:f.elements.toolchain.value.trim(),environment:JSON.parse(f.elements.environment.value||'{}')};
-    if(driver==='docker'){
-      sandbox.dockerfile={content:f.elements.dockerfileContent.value,files:sandboxContextFiles(f)};
+    if(sandboxDockerRecipeDriver(driver)){
+      const content=f.elements.dockerfileContent.value;
+      if(!content.trim()){f.elements.dockerfileContent.focus();throw new Error(lfT('必须填写内嵌 Dockerfile。','An inline Dockerfile is required.'))}
+      sandbox.dockerfile={content,files:sandboxContextFiles(f)};
       sandbox.readOnlyRootFS=f.elements.readOnlyRootFS.checked;
       if(f.elements.dependencyCache?.checked&&!f.elements.dependencyCache.disabled)sandbox.dependencyCache=true;
-      sandbox.privileged=f.elements.privileged.checked;
+      sandbox.privileged=driver==='docker'?f.elements.privileged.checked:false;
       if(f.elements.cpuCores.value)sandbox.cpuMillicores=Math.round(Number(f.elements.cpuCores.value)*1000);
       if(f.elements.memoryMiB.value)sandbox.memoryMiB=Number(f.elements.memoryMiB.value);
       if(f.elements.storageMiB.value)sandbox.storageMiB=Number(f.elements.storageMiB.value);

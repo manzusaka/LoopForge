@@ -229,6 +229,27 @@ test('repository drawer detects Git SSH URLs and persists a default repository',
   assert.ok(app.router.calls.some(c => c.method === 'DELETE' && c.path === '/api/repositories'));
 });
 
+test('repository preference offers Microsandbox and preserves an unavailable reference', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.evaluate(`
+    state.projectAdminDetailId='project-1';
+    state.data.sandboxes=[
+      {id:'micro',name:'Project Micro',projectId:'project-1',driver:'microsandbox'},
+      {id:'private-micro',name:'Private Micro',projectId:'other',driver:'microsandbox'}
+    ];
+    state.data.repositories=[{id:'micro-repo',projectId:'project-1',name:'Repo',preferredSandboxId:'deleted-micro'}];
+    openRepoDrawer('micro-repo');
+  `);
+  const select = app.document.querySelector('#repoDrawerForm').elements.preferredSandboxId;
+  assert.ok([...select.options].some(option => option.value === 'micro'));
+  assert.equal([...select.options].some(option => option.value === 'private-micro'), false);
+  const missing = [...select.options].find(option => option.value === 'deleted-micro');
+  assert.equal(select.value, 'deleted-micro');
+  assert.equal(missing.disabled, true);
+  assert.match(missing.textContent, /已不可用/);
+});
+
 test('repository drawer saves AI and prefix naming settings', async (t) => {
   const app = await loadApp();
   t.after(app.close);

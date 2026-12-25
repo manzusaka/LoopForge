@@ -49,10 +49,10 @@ test('sandbox form saves Docker limits and privilege and clears them when omitte
   `);
   let form = app.document.querySelector('#assetForm');
   const readOnlyHelp = form.querySelector('.field-help[aria-label="容器根文件系统只读说明"]');
-  const dockerFields = form.elements.readOnlyRootFS.closest('[data-sandbox-drivers="docker"]');
+  const dockerFields = form.elements.readOnlyRootFS.closest('[data-sandbox-drivers]');
   const nativeFields = form.querySelector('[data-sandbox-drivers="native"]');
   let advanced = dockerFields.querySelector('details.sandbox-advanced');
-  assert.deepEqual([...form.elements.driver.options].map((o) => [o.value, o.textContent]), [['docker', 'Docker'], ['native', '系统轻量隔离']]);
+  assert.deepEqual([...form.elements.driver.options].map((o) => [o.value, o.textContent]), [['docker', 'Docker'], ['microsandbox', 'Microsandbox'], ['native', '系统轻量隔离']]);
   assert.equal(dockerFields.hidden, false, 'a new sandbox starts as docker');
   assert.equal(nativeFields.hidden, true);
   assert.equal(advanced.open, false);
@@ -84,7 +84,7 @@ test('sandbox form saves Docker limits and privilege and clears them when omitte
   assert.equal(advanced.open, true);
   assert.equal(form.elements.privileged.checked, false);
   assert.equal(form.elements.privileged.disabled, false);
-  assert.equal(form.elements.privileged.closest('[data-sandbox-drivers]'), dockerFields);
+  assert.equal(form.elements.privileged.closest('[data-sandbox-privileged]').dataset.sandboxDrivers, 'docker');
   form.querySelector('.field-help[aria-label="特权模式说明"]').click();
   assert.match(app.document.querySelector('#huiTooltip:not([hidden])')?.textContent ?? '', /可能控制执行机器/);
   assert.equal(app.router.calls.some((c) => c.path === '/api/sandboxes' && c.method === 'PUT'), false);
@@ -196,6 +196,50 @@ test('sandbox form saves Docker limits and privilege and clears them when omitte
   assert.equal(form.elements.privileged.checked, true);
   assert.equal(form.elements.privileged.disabled, true);
   assert.equal(form.querySelector('button[type="submit"]'), null);
+});
+
+test('Microsandbox reuses the Docker recipe without privilege and requires a Dockerfile', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.router.put(/^\/api\/sandboxes$/, (call) => ({ status: 200, body: call.body }));
+  app.evaluate(`state.assetType='sandboxes';state.selectedAsset='__new__';renderAssets()`);
+  const form = app.document.querySelector('#assetForm');
+  assert.ok([...form.elements.driver.options].some(option => option.value === 'microsandbox'));
+  form.elements.privileged.checked = true;
+  chooseOption(form.elements.driver, 'microsandbox');
+  assert.equal(form.elements.privileged.checked, false, 'switching drivers clears privilege');
+  const privileged = form.elements.privileged.closest('[data-sandbox-privileged]');
+  assert.equal(privileged.hidden, true);
+  assert.equal(form.elements.privileged.disabled, true);
+  assert.equal(form.elements.dockerfileContent.closest('[data-sandbox-drivers]').hidden, false);
+  assert.match(form.querySelector('[data-sandbox-drivers="microsandbox"]').textContent, /KVM|轻量虚拟机/);
+
+  form.elements.id.value = 'micro-new';
+  form.elements.name.value = 'Microsandbox';
+  form.elements.dockerfileContent.value = '  \n';
+  form.dispatchEvent(new app.window.Event('submit', { bubbles: true, cancelable: true }));
+  await settle(2);
+  assert.equal(app.router.calls.some(call => call.path === '/api/sandboxes'), false);
+  assert.equal(app.document.activeElement, form.elements.dockerfileContent);
+
+  form.elements.dockerfileContent.value = 'FROM golang:1.25\n';
+  form.elements.environment.value = '{"GOFLAGS":"-mod=readonly"}';
+  form.elements.readOnlyRootFS.checked = true;
+  form.elements.cpuCores.value = '2';
+  form.elements.memoryMiB.value = '4096';
+  form.elements.storageMiB.value = '8192';
+  form.elements.privileged.checked = true;
+  form.dispatchEvent(new app.window.Event('submit', { bubbles: true, cancelable: true }));
+  await settle(2);
+  const saved = app.router.calls.find(call => call.path === '/api/sandboxes' && call.method === 'PUT').body;
+  assert.equal(saved.driver, 'microsandbox');
+  assert.equal(saved.privileged, false);
+  assert.equal(saved.dockerfile.content, 'FROM golang:1.25\n');
+  assert.deepEqual(saved.environment, { GOFLAGS: '-mod=readonly' });
+  assert.equal(saved.readOnlyRootFS, true);
+  assert.equal(saved.cpuMillicores, 2000);
+  assert.equal(saved.memoryMiB, 4096);
+  assert.equal(saved.storageMiB, 8192);
 });
 
 test('agent catalog search, presets, validation, persistence, clone, and delete update state', async (t) => {

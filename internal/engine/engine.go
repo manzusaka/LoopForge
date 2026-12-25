@@ -160,6 +160,12 @@ func (e *Engine) StartMaintenance(ctx context.Context) {
 	})
 }
 
+// LocalExecutionEnabled reports whether this platform process may execute
+// workspaces locally. Capability probes must not bypass a disabled executor.
+func (e *Engine) LocalExecutionEnabled() bool {
+	return e != nil && e.executes()
+}
+
 func (e *Engine) ConfigureExecution(instanceID, workspaceHost string, ttl time.Duration, enabled bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

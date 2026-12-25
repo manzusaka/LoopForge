@@ -136,6 +136,7 @@ type RegisterRequest struct {
 	MaxConcurrency         int                    `json:"maxConcurrency"`
 	Runtimes               []domain.RunnerRuntime `json:"runtimes,omitempty"`
 	NativeSandboxAvailable bool                   `json:"nativeSandboxAvailable"`
+	MicrosandboxAvailable  bool                   `json:"microsandboxAvailable"`
 }
 
 type RegisterResponse struct {

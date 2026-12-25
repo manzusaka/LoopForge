@@ -72,10 +72,13 @@ type ScheduleJob struct {
 	ProjectID            string                `json:"projectId"`
 	// Source limits which issues a trigger job starts.
 	// Empty means 工蜂 and TAPD (and platform-local issues). "gongfeng" or "tapd" starts only that source.
-	Source           string `json:"source,omitempty"`
-	TAPDWorkspaceID  string `json:"tapdWorkspaceId,omitempty"`
-	TAPDIterationID  string `json:"tapdIterationId,omitempty"`
-	WorkflowID       string `json:"workflowId,omitempty"`
+	Source          string `json:"source,omitempty"`
+	TAPDWorkspaceID string `json:"tapdWorkspaceId,omitempty"`
+	TAPDIterationID string `json:"tapdIterationId,omitempty"`
+	WorkflowID      string `json:"workflowId,omitempty"`
+	// SandboxProfileID optionally overrides the sandbox for this execution.
+	// Empty preserves AI auto-selection and LOOP workflow-following behavior.
+	SandboxProfileID string `json:"sandboxProfileId,omitempty"`
 	UseIssueWorkflow bool   `json:"useIssueWorkflow,omitempty"`
 	SkipDispatch     bool   `json:"skipDispatch,omitempty"`
 	// IssueStatuses limits trigger jobs to these local issue statuses.

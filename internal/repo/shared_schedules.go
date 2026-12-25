@@ -93,16 +93,17 @@ func (r *CatalogRepo) PublishSharedSchedule(jobID, projectID string, v domain.Sh
 				return err
 			}
 		}
-		assets, err := catalog.sharedScheduleAssets(job.References)
+		assets, err := catalog.sharedScheduleAssets(job.References, job.SandboxProfileID)
 		if err != nil {
 			return err
 		}
+		v.SandboxProfileID = job.SandboxProfileID
 		v.Assets = assets
-		v.References = make([]domain.AssistantReference, 0, len(assets))
-		for _, asset := range assets {
-			ref, shared, ok := catalog.sharedScheduleReference(domain.AssistantReference{Type: asset.Type, ID: asset.ID})
-			if !ok || !shared || ref.ProjectID != asset.ProjectID {
-				return fmt.Errorf("%w：%s/%s 的权限或归属已变更", ErrSharedScheduleReferences, asset.Type, asset.ID)
+		v.References = make([]domain.AssistantReference, 0, len(refs))
+		for _, direct := range refs {
+			ref, shared, ok := catalog.sharedScheduleReference(direct)
+			if !ok || !shared || ref.ProjectID != direct.ProjectID {
+				return fmt.Errorf("%w：%s/%s 的权限或归属已变更", ErrSharedScheduleReferences, direct.Type, direct.ID)
 			}
 			v.References = append(v.References, ref)
 		}

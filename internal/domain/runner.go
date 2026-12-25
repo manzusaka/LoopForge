@@ -339,6 +339,7 @@ type RunnerHeartbeat struct {
 	Version                string          `json:"version,omitempty"`
 	Runtimes               []RunnerRuntime `json:"runtimes,omitempty"`
 	NativeSandboxAvailable bool            `json:"nativeSandboxAvailable"`
+	MicrosandboxAvailable  bool            `json:"microsandboxAvailable"`
 }
 
 type Runner struct {
@@ -352,6 +353,9 @@ type Runner struct {
 	// NativeSandboxAvailable is reported by the daemon. Older Runners leave it
 	// false so the platform does not choose native automatically for them.
 	NativeSandboxAvailable bool `json:"nativeSandboxAvailable"`
+	// MicrosandboxAvailable is explicitly reported by the daemon. Older Runners
+	// omit it and therefore never qualify as Microsandbox targets.
+	MicrosandboxAvailable bool `json:"microsandboxAvailable"`
 	// RunLimit caps both admitted top-level LOOPs and concurrent tasks on a
 	// personal machine. Each is counted separately. 0 means unlimited.
 	RunLimit   int             `json:"runLimit"`
@@ -387,6 +391,12 @@ func PublicRunners(items []Runner) []Runner {
 		out[i] = PublicRunner(r)
 	}
 	return out
+}
+
+// SupportsMicrosandbox requires an online Linux runner with an explicit
+// capability report. Missing reports from old Runners are false.
+func (r Runner) SupportsMicrosandbox() bool {
+	return r.MicrosandboxAvailable && r.OS == "linux" && r.Status == "online"
 }
 
 func (r Runner) SharedWithProject(projectID string) bool {
@@ -687,7 +697,7 @@ func (s *RunnerSandboxSpec) UnmarshalJSON(raw []byte) error {
 	}
 	*s = RunnerSandboxSpec(payload.frozenSpec)
 	driver := strings.TrimSpace(s.Profile.Driver)
-	if !ConversationSandboxDriver(driver) || driver == SandboxDriverDocker || strings.TrimSpace(payload.Environment.ID) == "" {
+	if !ConversationSandboxDriver(driver) || SandboxDockerRecipeDriver(driver) || strings.TrimSpace(payload.Environment.ID) == "" {
 		return nil
 	}
 	for key, value := range payload.Environment.Variables {

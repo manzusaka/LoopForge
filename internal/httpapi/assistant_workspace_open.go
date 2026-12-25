@@ -70,12 +70,16 @@ func (h *agentToolGateway) workspaceOpenDescriptorFor(s *AgentToolSession) agent
 	return d
 }
 
+var assistantMicrosandboxPlatformAvailable = runtime.MicrosandboxAvailable
+
 // conversationSandboxKind folds a sandbox driver into the kinds a user can
 // prefer for conversation workspaces.
 func conversationSandboxKind(profile domain.SandboxProfile) string {
 	switch strings.TrimSpace(profile.Driver) {
 	case "", domain.SandboxDriverDocker:
 		return domain.SandboxDriverDocker
+	case domain.SandboxDriverMicrosandbox:
+		return domain.SandboxDriverMicrosandbox
 	}
 	return domain.SandboxDriverNative
 }
@@ -87,12 +91,23 @@ func conversationSandboxKind(profile domain.SandboxProfile) string {
 func (h *agentToolGateway) conversationSandboxChoices(s *AgentToolSession) ([]domain.SandboxProfile, string) {
 	choices := h.repo.ConversationSandboxes(s.ProjectID)
 	nativeAvailable := runtime.NativeSandboxAvailable
+	microsandboxAvailable := func() bool {
+		return h.engine.LocalExecutionEnabled() && assistantMicrosandboxPlatformAvailable()
+	}
 	if s.ExecutionRunnerID != "" {
 		runner, _ := h.repo.Runner(s.ExecutionRunnerID)
 		nativeAvailable = runner.SupportsNativeSandbox
+		microsandboxAvailable = runner.SupportsMicrosandbox
 	}
 	choices = slices.DeleteFunc(choices, func(profile domain.SandboxProfile) bool {
-		return conversationSandboxKind(profile) == domain.SandboxDriverNative && !nativeAvailable(profile.Driver)
+		switch conversationSandboxKind(profile) {
+		case domain.SandboxDriverMicrosandbox:
+			return !microsandboxAvailable()
+		case domain.SandboxDriverNative:
+			return !nativeAvailable(profile.Driver)
+		default:
+			return false
+		}
 	})
 	prefer := h.repo.AssistantPreferences(s.UserID).WorkspaceDriver
 	if prefer == "" {
@@ -118,6 +133,9 @@ func workspaceSandboxGuide(choices []domain.SandboxProfile, preferred string) st
 	for _, profile := range choices {
 		if profile.ID != preferred {
 			continue
+		}
+		if conversationSandboxKind(profile) == domain.SandboxDriverMicrosandbox {
+			return fmt.Sprintf("用户在 AI 助手设置里倾向 Microsandbox 沙箱：新开工作区且没有特殊要求时用 %s，任务需要的语言或工具链只有其他环境具备时再换", preferred)
 		}
 		if conversationSandboxKind(profile) == domain.SandboxDriverNative {
 			return fmt.Sprintf("用户在 AI 助手设置里倾向 native 沙箱（执行机器上的系统轻量隔离，使用执行机器已装的工具链）：新开工作区且没有特殊要求时用 %s，任务需要的语言或工具链只有其他环境具备时再换", preferred)
@@ -496,6 +514,14 @@ func (h *agentToolGateway) bindConversationWorkspace(ctx context.Context, s *Age
 			// that workspace, with the repositories it already cloned.
 			if run, ok := h.ownConversationWorkspace(conv, s.ProjectID, wanted); ok {
 				binding.Run, reuse = run, true
+			}
+		}
+		if !reuse && strings.TrimSpace(s.SandboxProfileID) == "" && choice.SandboxID != "" {
+			// A model-selected environment must still be in the live, compatibility-
+			// filtered shortlist. A user's fixed choice is intentionally not filtered.
+			choices, _ := h.conversationSandboxChoices(s)
+			if !slices.ContainsFunc(choices, func(profile domain.SandboxProfile) bool { return profile.ID == wanted }) {
+				return binding, fmt.Errorf("所选运行环境 %s 不在当前对话的可用候选中", wanted)
 			}
 		}
 		if !reuse {

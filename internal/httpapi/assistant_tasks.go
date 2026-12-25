@@ -297,7 +297,7 @@ func (h *assistantHandlers) executeAssistantTask(ctx context.Context, user domai
 	now := time.Now().UTC()
 	lang := locale.FromContext(ctx)
 	prompt := assistantMessage{Role: "user", Content: scheduledAssistantPrompt(*task, mode, lang), AuthorID: user.ID, AuthorName: user.LoginName, CreatedAt: now, References: messageReferences}
-	pending := assistantConversation{ID: sessionID, Title: lang.Text("定时 · ", "Scheduled · ") + task.Name, ProjectID: task.ProjectID, Model: model, Executor: cliEngine, ExecutionTarget: target, Source: origin.Source, TaskID: origin.TaskID, Messages: []assistantMessage{prompt}}
+	pending := assistantConversation{ID: sessionID, Title: lang.Text("定时 · ", "Scheduled · ") + task.Name, ProjectID: task.ProjectID, SandboxProfileID: task.SandboxProfileID, Model: model, Executor: cliEngine, ExecutionTarget: target, Source: origin.Source, TaskID: origin.TaskID, Messages: []assistantMessage{prompt}}
 	// A pinned conversation continues while it belongs to this job and its
 	// bound runner remains authorized. A fresh conversation may use the fallback.
 	if id := policy.Continue; id != "" {

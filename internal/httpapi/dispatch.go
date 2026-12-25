@@ -18,6 +18,7 @@ import (
 type dispatchRequest struct {
 	Language                                          string
 	IssueID, WorkflowID, ScheduleJobID, TriggerOrigin string
+	SandboxProfileID                                  string
 	WorkspaceRunID                                    string
 	Rerun                                             bool
 	TriggerUserID                                     int64
@@ -172,7 +173,8 @@ func planIssueDispatch(d *deps, req dispatchRequest, issue domain.Issue, respons
 		Language:  req.Language,
 		ProjectID: issue.ProjectID, IssueID: issue.ID, TAPDID: issue.RequirementTAPDID(), ResponsibleUserID: runUserID, IssueNumber: issue.Number,
 		ScheduleJobID: strings.TrimSpace(req.ScheduleJobID), WorkspaceRunID: req.WorkspaceRunID,
-		IssueRunnerID: strings.TrimSpace(issue.ExecutionRunnerID),
+		ScheduleSandboxProfileID: strings.TrimSpace(req.SandboxProfileID),
+		IssueRunnerID:            strings.TrimSpace(issue.ExecutionRunnerID),
 	}
 	return issueDispatchPlan{
 		project: project, workflowID: workflowID, repositories: repositories, execution: execution,

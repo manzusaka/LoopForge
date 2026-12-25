@@ -633,6 +633,16 @@ function fillScheduleJobForm(job={}){
   syncScheduleJobTiming();
   syncScheduleJobKind();
   fillSharedScheduleForm(job);
+  const sandbox=f.elements.sandboxProfileId,sandboxID=job.sandboxProfileId||'';
+  if(sandbox){
+    const projectId=job.projectId||state.projectFilter;
+    const available=(state.data.sandboxes||[]).filter(profile=>(profile.shared||profile.projectId===projectId)&&!profile.privileged&&['docker','microsandbox','native','seatbelt','bwrap'].includes(profile.driver));
+    const emptyLabel=f.elements.jobKind.value==='assistant'?lfT('由 Agent 选择','Let Agent choose'):lfT('跟随 LOOP 的设置','Use the LOOP setting');
+    sandbox.innerHTML=`<option value="">${escapeHTML(emptyLabel)}</option>`+available.map(profile=>`<option value="${escapeHTML(profile.id)}" data-i18n-skip>${escapeHTML(typeof sopSandboxLabel==='function'?sopSandboxLabel(profile):(profile.name||profile.id))}</option>`).join('');
+    if(sandboxID&&!available.some(profile=>profile.id===sandboxID))sandbox.insertAdjacentHTML('beforeend',`<option value="${escapeHTML(sandboxID)}" disabled>${escapeHTML(lfT(`已不可用 · ${sandboxID}`,`Unavailable · ${sandboxID}`))}</option>`);
+    sandbox.value=sandboxID;
+    sandbox.disabled=!!f.elements.sharedTaskId.value;
+  }
   syncSchedulePromptEditor();
 }
 function projectTriggerJob(){return scheduleJobsInView(state.data.scheduleJobs,state.projectFilter).find(job=>!job.skipDispatch)}
@@ -949,6 +959,7 @@ async function saveScheduleJob(e,{runNow=false}={}){
     skipDispatch:assistant,
     notifications:assistant?notificationPayload(scheduleNotificationBindings):[],
     workflowId:assistant?'':f.elements.workflowId.value,
+    sandboxProfileId:f.elements.sandboxProfileId.value,
     useIssueWorkflow:assistant?false:!!f.elements.useIssueWorkflow.checked,
     source:assistant?'':(f.elements.source?f.elements.source.value:''),
     issueStatuses:assistant?[]:[...f.querySelectorAll('[name="issueStatus"]:checked')].map(cb=>cb.value),
