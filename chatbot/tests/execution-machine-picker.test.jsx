@@ -153,6 +153,12 @@ describe("execution machine picker", () => {
     expect(docker).toHaveAttribute("title", "Docker-generic-docker");
     expect(container.textContent).not.toContain("mac-tools");
 
+    rerender(<ExecutionMachinePicker chat={{ ...chat, workspaceSandbox: { id: "micro-1", driver: "microsandbox" } }} />);
+    const micro = container.querySelector(".machine-sandbox");
+    expect(micro).toHaveTextContent("micro-1");
+    expect(micro.querySelector("svg")).toHaveAttribute("data-icon", "sandbox-microvm");
+    expect(micro).toHaveAttribute("title", "Microsandbox-micro-1");
+
     rerender(<ExecutionMachinePicker chat={{ ...chat, workspaceSandbox: null }} />);
     expect(container.querySelector(".machine-sandbox")).toBeNull();
   });

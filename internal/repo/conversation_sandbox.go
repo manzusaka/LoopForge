@@ -28,13 +28,13 @@ func validateConversationSandbox(projectID string, profile domain.SandboxProfile
 		return fmt.Errorf("请选择本项目或共享的沙箱配置")
 	}
 	switch profile.Driver {
-	case domain.SandboxDriverDocker:
+	case domain.SandboxDriverDocker, domain.SandboxDriverMicrosandbox:
 		if profile.Dockerfile == nil || strings.TrimSpace(profile.Dockerfile.Content) == "" {
-			return fmt.Errorf("Docker 沙箱 %s 没有 Dockerfile，请联系项目 Owner 更新沙箱配置", profile.ID)
+			return fmt.Errorf("Docker 或 Microsandbox 沙箱 %s 没有 Dockerfile，请联系项目 Owner 更新沙箱配置", profile.ID)
 		}
 	case domain.SandboxDriverNative, domain.SandboxDriverSeatbelt, domain.SandboxDriverBwrap:
 	default:
-		return fmt.Errorf("对话工作区只支持 Docker 或 native 沙箱")
+		return fmt.Errorf("对话工作区只支持 Docker、Microsandbox 或 native 沙箱")
 	}
 	return nil
 }

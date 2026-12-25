@@ -277,6 +277,7 @@ type AssistantTask struct {
 	References           []AssistantReference  `json:"references,omitempty"`
 	Model                string                `json:"model,omitempty"`
 	ProjectID            string                `json:"projectId,omitempty"`
+	SandboxProfileID     string                `json:"sandboxProfileId,omitempty"`
 	SessionID            string                `json:"sessionId,omitempty"`
 	Cron                 string                `json:"cron,omitempty"`
 	IntervalSec          int                   `json:"intervalSec,omitempty"`

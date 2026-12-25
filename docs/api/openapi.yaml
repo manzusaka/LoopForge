@@ -925,7 +925,7 @@ paths:
                 id: {type: string}
                 title: {type: string}
                 projectId: {type: string}
-                sandboxProfileId: {type: string, description: Initial Docker sandbox choice; empty follows project default}
+                sandboxProfileId: {type: string, description: Initial authorized Docker, Microsandbox or native sandbox choice; empty follows the existing automatic selection behavior}
                 model: {type: string}
                 messages:
                   type: array
@@ -986,14 +986,61 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {description: The conversation's project binding changed}
+  /api/runners/register:
+    post:
+      tags: [Runners]
+      operationId: registerRunner
+      summary: Register or renew an execution machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runnerId: {type: string}
+                name: {type: string}
+                os: {type: string}
+                arch: {type: string}
+                version: {type: string}
+                labels: {type: array, items: {type: string}}
+                maxConcurrency: {type: integer}
+                runtimes: {type: array, items: {$ref: "#/components/schemas/OpenObject"}}
+                nativeSandboxAvailable: {type: boolean, description: Explicit native isolation capability; omitted means false}
+                microsandboxAvailable: {type: boolean, description: Explicit Linux KVM Microsandbox capability; omitted by old Runners and interpreted as unsupported}
+      responses:
+        "200": {description: Runner session issued}
+        "401": {description: Invalid bootstrap or bind credential}
+  /api/runners/heartbeat:
+    post:
+      tags: [Runners]
+      operationId: heartbeatRunner
+      summary: Report execution machine liveness and capabilities
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: {type: string}
+                runningTasks: {type: integer}
+                maxConcurrency: {type: integer}
+                version: {type: string}
+                runtimes: {type: array, items: {$ref: "#/components/schemas/OpenObject"}}
+                nativeSandboxAvailable: {type: boolean, description: Explicit native isolation capability; omitted means false}
+                microsandboxAvailable: {type: boolean, description: Explicit Linux KVM Microsandbox capability; omitted by old Runners and interpreted as unsupported without rejecting the heartbeat}
+      responses:
+        "200": {description: Heartbeat accepted}
+        "401": {description: Invalid or expired Runner session}
   /api/assistant/sessions/{id}/sandbox:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string}}
     put:
       tags: [Assistant]
       operationId: setAssistantSessionSandbox
-      summary: Select the Docker sandbox of an ordinary conversation
-      description: The conversation owner must have project edit access. Select a project-owned or shared Docker sandbox; empty lets Main Bot choose when it opens the workspace, falling back to the platform generic-docker sandbox; never a host shell. A non-empty selection overrides Main Bot's choice. Generation in progress or a bound workspace returns 409. Existing workspace snapshots are immutable.
+      summary: Select the sandbox of an ordinary project or personal conversation
+      description: Select an authorized Docker, Microsandbox or native sandbox. Project conversations accept project-owned or shared assets; personal conversations accept only shared assets. Empty lets Main Bot choose when it opens the workspace, falling back to generic-docker. Task and shared conversations, and ordinary conversations with running generation, reject changes. Existing workspace snapshots are immutable and explicit Microsandbox selections never silently downgrade.
       requestBody:
         required: true
         content:
@@ -5609,20 +5656,20 @@ components:
         toolchain: {type: string, description: Tool and version hints used when an Agent chooses a sandbox}
         projectId: {type: string, description: Owning project (required)}
         shared: {type: boolean, description: Visible to every project}
-        driver: {type: string, enum: [native, docker]}
+        driver: {type: string, enum: [native, docker, microsandbox]}
         dockerfile:
           type: object
-          description: "driver=docker (required): the image recipe, stored with the sandbox. Ignored for other drivers."
+          description: "Required for driver=docker and driver=microsandbox: the non-blank image recipe and its managed relative-path build context, stored with the sandbox. Ignored for native."
           required: [content]
           properties:
-            content: {type: string, description: Dockerfile text}
+            content: {type: string, description: Dockerfile text; must contain non-whitespace content for Docker and Microsandbox}
             files: {type: object, additionalProperties: {type: string}, description: Build-context files keyed by relative path}
-        readOnlyRootFS: {type: boolean, description: "driver=docker only"}
-        dependencyCache: {type: boolean, default: false, description: Optional workspace-local package download cache for platform-hosted nonprivileged Docker. Reused when the same workspace is restored on the same host.}
-        privileged: {type: boolean, default: false, description: "Docker only. Requests privileged workspace containers on an execution host that allows them."}
-        cpuMillicores: {type: integer, format: int64, minimum: 0, maximum: 9223372036854, description: "Docker CPU limit in millicores. 1000 is one CPU, 0 or omitted inherits machine settings, and the minimum configured limit is 10."}
-        memoryMiB: {type: integer, format: int64, minimum: 0, maximum: 8796093022207, description: "Docker memory limit in MiB. 0 or omitted inherits machine settings, and the minimum configured limit is 6."}
-        storageMiB: {type: integer, format: int64, minimum: 0, maximum: 8796093022207, description: "Docker writable layer limit in MiB. 0 or omitted inherits machine settings. Skipped if the Docker storage backend lacks quota support."}
+        readOnlyRootFS: {type: boolean, description: "Docker and Microsandbox"}
+        dependencyCache: {type: boolean, default: false, description: Optional workspace-local package download cache for platform-hosted nonprivileged Docker or Microsandbox. Reused when the same workspace is restored on the same host.}
+        privileged: {type: boolean, default: false, description: "Docker only. Microsandbox rejects privileged=true; it is never silently normalized to false."}
+        cpuMillicores: {type: integer, format: int64, minimum: 0, maximum: 9223372036854, description: "Docker or Microsandbox CPU limit in millicores. 1000 is one CPU, 0 or omitted inherits machine settings, and the minimum configured limit is 10."}
+        memoryMiB: {type: integer, format: int64, minimum: 0, maximum: 8796093022207, description: "Docker or Microsandbox memory limit in MiB. 0 or omitted inherits machine settings, and the minimum configured limit is 6."}
+        storageMiB: {type: integer, format: int64, minimum: 0, maximum: 8796093022207, description: "Docker writable-layer or Microsandbox storage limit in MiB. 0 or omitted inherits machine settings. Skipped when the execution backend lacks storage-limit support."}
         environment: {type: object, additionalProperties: {type: string}, description: Variables added to every command; a native sandbox keeps the execution machine's PATH unless this sets one}
     APIToken:
       type: object
@@ -6960,6 +7007,9 @@ components:
         workflowId:
           type: string
           description: Required for trigger jobs. Ignored when skipDispatch is true.
+        sandboxProfileId:
+          type: string
+          description: Optional authorized sandbox override, including driver=microsandbox. Empty preserves AI auto-selection or LOOP workflow-following behavior. Shared subscriptions copy the pinned version's reference and never follow later source edits.
         useIssueWorkflow:
           type: boolean
           description: When true, prefer the issue's bound LOOP and fall back to workflowId.
@@ -7341,6 +7391,7 @@ components:
         name: {type: string}
         description: {type: string}
         prompt: {type: string}
+        sandboxProfileId: {type: string, description: Optional sandbox reference frozen into this published version and copied to subscriptions}
         model: {type: string}
         cron: {type: string}
         intervalSec: {type: integer}

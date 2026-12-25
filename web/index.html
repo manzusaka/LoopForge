@@ -1315,6 +1315,11 @@
               <select name="workflowId" class="select"></select>
               <label class="schedule-check schedule-check-follow"><input name="useIssueWorkflow" type="checkbox" checked> 优先使用需求已绑定的 LOOP（没有则用默认 LOOP）</label>
             </div>
+            <div id="scheduleSandboxField">
+              <label for="scheduleSandboxProfile">运行沙箱</label>
+              <select id="scheduleSandboxProfile" name="sandboxProfileId" class="select" aria-describedby="scheduleSandboxHint"></select>
+              <p class="schedule-field-hint" id="scheduleSandboxHint">留空时，AI 定时任务由 Agent 自动选择，LOOP 调度跟随流程设置；选择后仅使用明确指定的资产，不会自动降级。</p>
+            </div>
             <div data-schedule-kind="dispatch">
               <label>同步哪些来源</label>
               <select class="select" name="source" aria-label="同步哪些来源">

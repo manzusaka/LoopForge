@@ -63,11 +63,12 @@ func registerTestRunner(t *testing.T, h http.Handler) (runnerID, session string)
 	t.Helper()
 	t.Setenv("AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN", "boot-secret")
 	body := map[string]any{
-		"name":           "test-mac",
-		"os":             "darwin",
-		"arch":           "arm64",
-		"version":        "0.1.0",
-		"maxConcurrency": 1,
+		"name":                  "test-mac",
+		"os":                    "darwin",
+		"arch":                  "arm64",
+		"version":               "0.1.0",
+		"maxConcurrency":        1,
+		"microsandboxAvailable": true,
 		"runtimes": []domain.RunnerRuntime{
 			{Provider: "mock", BinaryPath: "(builtin)", Status: "online"},
 		},
@@ -227,6 +228,15 @@ func TestRunnerDeregisterRemovesMachineAndSelections(t *testing.T) {
 	}
 }
 
+func TestRunnerRegisterPersistsMicrosandboxCapability(t *testing.T) {
+	h := newRunnerTestServer(t)
+	runnerID, _ := registerTestRunner(t, h)
+	list := requestEmptyJSON[[]domain.Runner](t, h, http.MethodGet, "/api/runners", http.StatusOK)
+	if len(list) != 1 || list[0].ID != runnerID || !list[0].MicrosandboxAvailable {
+		t.Fatalf("registration did not persist Microsandbox capability: %+v", list)
+	}
+}
+
 func TestRunnerDisconnectKeepsRegistrationAndSession(t *testing.T) {
 	h := newRunnerTestServer(t)
 	t.Setenv("AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN", "boot-secret")
@@ -302,6 +312,7 @@ func TestRunnerTaskEndToEnd(t *testing.T) {
 		"status":                 "idle",
 		"runningTasks":           0,
 		"nativeSandboxAvailable": true,
+		"microsandboxAvailable":  true,
 		"runtimes":               []domain.RunnerRuntime{{Provider: "mock", BinaryPath: "(builtin)", Status: "online"}},
 	}, auth)
 	if rec.Code != http.StatusOK {
@@ -310,7 +321,7 @@ func TestRunnerTaskEndToEnd(t *testing.T) {
 
 	// The runner appears in the management list without session material.
 	list := requestEmptyJSON[[]domain.Runner](t, h, http.MethodGet, "/api/runners", http.StatusOK)
-	if len(list) != 1 || list[0].ID != runnerID || !list[0].NativeSandboxAvailable {
+	if len(list) != 1 || list[0].ID != runnerID || !list[0].NativeSandboxAvailable || !list[0].MicrosandboxAvailable {
 		t.Fatalf("unexpected runner list: %+v", list)
 	}
 	if list[0].SessionTokenHash != "" || list[0].SessionExpiresAt != nil {

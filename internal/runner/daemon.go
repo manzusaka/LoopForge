@@ -369,6 +369,7 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 		MaxConcurrency:         d.cfg.MaxConcurrency,
 		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+		MicrosandboxAvailable:  runtime.MicrosandboxAvailable(),
 	})
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
@@ -508,6 +509,7 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Version:                runnerVersion,
 		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+		MicrosandboxAvailable:  runtime.MicrosandboxAvailable(),
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()

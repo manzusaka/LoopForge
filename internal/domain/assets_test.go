@@ -9,6 +9,14 @@ func TestValidateSandboxAssets(t *testing.T) {
 	docker := func(d *SandboxDockerfile) SandboxProfile {
 		return SandboxProfile{ID: "box", Driver: SandboxDriverDocker, Dockerfile: d}
 	}
+	microsandbox := func() SandboxProfile {
+		return SandboxProfile{
+			ID: "micro", Driver: SandboxDriverMicrosandbox, Toolchain: "go",
+			Dockerfile:  &SandboxDockerfile{Content: "FROM golang", Files: map[string]string{"src/app.go": "package main"}},
+			Environment: map[string]string{"GOFLAGS": "-mod=readonly"}, ReadOnlyRootFS: true,
+			CPUMillicores: 2000, MemoryMiB: 4096, StorageMiB: 8192,
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		profile SandboxProfile
@@ -27,6 +35,32 @@ func TestValidateSandboxAssets(t *testing.T) {
 		{"docker memory overflow", SandboxProfile{Driver: SandboxDriverDocker, Dockerfile: &SandboxDockerfile{Content: "FROM debian"}, MemoryMiB: DockerSandboxMaxMemoryMiB + 1}, false},
 		{"docker storage negative", SandboxProfile{Driver: SandboxDriverDocker, Dockerfile: &SandboxDockerfile{Content: "FROM debian"}, StorageMiB: -1}, false},
 		{"docker storage overflow", SandboxProfile{Driver: SandboxDriverDocker, Dockerfile: &SandboxDockerfile{Content: "FROM debian"}, StorageMiB: DockerSandboxMaxStorageMiB + 1}, false},
+		{"microsandbox complete recipe", microsandbox(), true},
+		{"microsandbox privileged", func() SandboxProfile { p := microsandbox(); p.Privileged = true; return p }(), false},
+		{"microsandbox blank dockerfile", func() SandboxProfile { p := microsandbox(); p.Dockerfile.Content = " \n\t"; return p }(), false},
+		{"microsandbox context escape", func() SandboxProfile {
+			p := microsandbox()
+			p.Dockerfile.Files = map[string]string{"../escape": "x"}
+			return p
+		}(), false},
+		{"microsandbox backslash context", func() SandboxProfile {
+			p := microsandbox()
+			p.Dockerfile.Files = map[string]string{`..\escape`: "x"}
+			return p
+		}(), false},
+		{"microsandbox negative storage", func() SandboxProfile { p := microsandbox(); p.StorageMiB = -1; return p }(), false},
+		{"microsandbox bad environment", func() SandboxProfile {
+			p := microsandbox()
+			p.Environment = map[string]string{"BAD=NAME": "x"}
+			return p
+		}(), false},
+		{"microsandbox zero limits", func() SandboxProfile {
+			p := microsandbox()
+			p.CPUMillicores = 0
+			p.MemoryMiB = 0
+			p.StorageMiB = 0
+			return p
+		}(), true},
 		{"local", SandboxProfile{Driver: SandboxDriverLocal}, false},
 		{"unknown driver", SandboxProfile{Driver: "vm"}, false},
 	} {
@@ -46,6 +80,50 @@ func TestRunnerSandboxNamesTheRecipeAfterTheSandbox(t *testing.T) {
 	}
 	if spec := RunnerSandbox(SandboxProfile{ID: "bare", Driver: SandboxDriverNative, Environment: map[string]string{"A": "1"}}); spec.Dockerfile != nil || spec.Profile.Environment["A"] != "1" {
 		t.Fatalf("a native sandbox = %+v", spec)
+	}
+}
+
+func TestMicrosandboxSandboxCapabilities(t *testing.T) {
+	profile := SandboxProfile{Driver: SandboxDriverMicrosandbox}
+	if !profile.SupportsDependencyCache() {
+		t.Fatal("Microsandbox should support the Docker-compatible dependency cache")
+	}
+	if profile.SupportsIsolatedCommandGate() {
+		t.Fatal("Microsandbox must not claim the Docker-only isolated command gate")
+	}
+	profile.ReadOnlyRootFS = true
+	if profile.SupportsDependencyCache() {
+		t.Fatal("a read-only root filesystem must disable dependency caching")
+	}
+}
+
+func TestRunnerSandboxDeepCopiesNestedConfiguration(t *testing.T) {
+	profile := SandboxProfile{
+		ID: "micro", Driver: SandboxDriverMicrosandbox,
+		Environment: map[string]string{"TOKEN": "version-1", "KEEP": "yes"},
+		Dockerfile: &SandboxDockerfile{Content: "FROM golang", Files: map[string]string{
+			"keep.txt": "version-1", "remove.txt": "present",
+		}},
+	}
+	first := RunnerSandbox(profile)
+	second := RunnerSandbox(profile)
+
+	profile.Environment["TOKEN"] = "version-2"
+	profile.Environment["NEW"] = "source-only"
+	delete(profile.Environment, "KEEP")
+	profile.Dockerfile.Files["keep.txt"] = "version-2"
+	profile.Dockerfile.Files["new.txt"] = "source-only"
+	delete(profile.Dockerfile.Files, "remove.txt")
+
+	wantEnvironment := map[string]string{"TOKEN": "version-1", "KEEP": "yes"}
+	wantFiles := map[string]string{"keep.txt": "version-1", "remove.txt": "present"}
+	if !reflect.DeepEqual(first.Profile.Environment, wantEnvironment) || !reflect.DeepEqual(first.Dockerfile.Files, wantFiles) {
+		t.Fatalf("source mutation polluted snapshot: %+v", first)
+	}
+	first.Profile.Environment["TOKEN"] = "snapshot-1-only"
+	first.Dockerfile.Files["keep.txt"] = "snapshot-1-only"
+	if !reflect.DeepEqual(second.Profile.Environment, wantEnvironment) || !reflect.DeepEqual(second.Dockerfile.Files, wantFiles) {
+		t.Fatalf("snapshots share nested maps: %+v", second)
 	}
 }
 

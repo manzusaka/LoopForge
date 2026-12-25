@@ -114,7 +114,7 @@ func (p AssistantPreferences) Sanitized() AssistantPreferences {
 // can prefer, and empty for no preference.
 func ValidAssistantWorkspaceDriver(driver string) bool {
 	switch driver {
-	case "", SandboxDriverDocker, SandboxDriverNative:
+	case "", SandboxDriverDocker, SandboxDriverNative, SandboxDriverMicrosandbox:
 		return true
 	}
 	return false

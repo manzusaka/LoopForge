@@ -44,6 +44,47 @@ func TestWorkflowSaveRequiresExistingSandboxProfile(t *testing.T) {
 	}
 }
 
+func TestWorkflowSaveAuthorizesMicrosandboxReference(t *testing.T) {
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	for _, project := range []domain.Project{{ID: "alpha", Key: "ALPHA", Name: "Alpha"}, {ID: "other", Key: "OTHER", Name: "Other"}} {
+		if err := s.PutProject(project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, profile := range []domain.SandboxProfile{
+		{ID: "alpha-micro", Name: "Alpha Micro", ProjectID: "alpha", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine"}},
+		{ID: "other-micro", Name: "Other Micro", ProjectID: "other", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine"}},
+		{ID: "shared-micro", Name: "Shared Micro", ProjectID: "other", Shared: true, Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine"}},
+	} {
+		if err := s.PutSandbox(profile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces"))), tracker.NewService(), "", "")
+	for _, tc := range []struct {
+		name, id, sandboxID string
+		want                int
+	}{
+		{name: "project asset", id: "alpha-own-micro", sandboxID: "alpha-micro", want: http.StatusOK},
+		{name: "shared asset", id: "alpha-shared-micro", sandboxID: "shared-micro", want: http.StatusOK},
+		{name: "other project private asset", id: "alpha-private-micro", sandboxID: "other-micro", want: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestJSON[map[string]any](t, h, http.MethodPut, "/api/workflows", domain.WorkflowDefinition{
+				ID: tc.id, Name: tc.id, ProjectID: "alpha", SandboxProfileID: tc.sandboxID,
+			}, tc.want)
+			_, exists := s.Workflow(tc.id)
+			if exists != (tc.want == http.StatusOK) {
+				t.Fatalf("workflow stored=%v, want %v", exists, tc.want == http.StatusOK)
+			}
+		})
+	}
+}
+
 func TestSandboxDeleteAndUnshareCheckWorkflowReferencesCaseInsensitively(t *testing.T) {
 	s, err := repo.OpenTest()
 	if err != nil {

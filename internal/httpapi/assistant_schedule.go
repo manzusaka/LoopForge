@@ -100,6 +100,7 @@ func (h *assistantHandlers) runScheduleJobPromptResult(job domain.ScheduleJob, o
 			return result, err
 		}
 		job.References = domain.CloneAssistantReferences(version.References)
+		job.SandboxProfileID = version.SandboxProfileID
 		ctx = context.WithValue(ctx, scheduledAssetsKey{}, scheduledAssets{ProjectID: job.ProjectID, Version: version})
 	}
 	if prompt == "" {
@@ -124,12 +125,13 @@ func (h *assistantHandlers) runScheduleJobPromptResult(job domain.ScheduleJob, o
 		return result, err
 	}
 	task := assistantTask{
-		Name:          job.Name,
-		Prompt:        prompt,
-		References:    refs,
-		Model:         model,
-		ProjectID:     job.ProjectID,
-		Notifications: domain.CloneNotificationBindings(job.Notifications),
+		Name:             job.Name,
+		Prompt:           prompt,
+		References:       refs,
+		Model:            model,
+		ProjectID:        job.ProjectID,
+		SandboxProfileID: job.SandboxProfileID,
+		Notifications:    domain.CloneNotificationBindings(job.Notifications),
 	}
 	ctx = withAssistantSessionOrigin(ctx, domain.AssistantSourceScheduled, job.ID)
 	policy := scheduledSessionPolicy{KeepHistory: true, Timeout: job.ExecutionTimeout(), Opened: opened, ReportUsage: func(model string, usage *domain.TokenUsage) {

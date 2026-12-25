@@ -44,7 +44,17 @@ func (h *assistantHandlers) validateScheduledAssets(ctx context.Context, project
 	if scope.ProjectID != projectID {
 		return fmt.Errorf("共享任务引用授权不属于当前项目")
 	}
-	return h.repo.ValidateSharedScheduleAssets(scope.Version)
+	if err := h.repo.ValidateSharedScheduleAssets(scope.Version); err != nil {
+		return err
+	}
+	for _, asset := range scope.Version.Assets {
+		if asset.Type == "sandbox" {
+			if _, err := h.repo.ConversationSandbox(projectID, asset.ID); err != nil {
+				return fmt.Errorf("共享任务沙箱引用不可用：%w", err)
+			}
+		}
+	}
+	return nil
 }
 
 func scheduledAssetRead(ctx context.Context, projectID, operation, id string) bool {

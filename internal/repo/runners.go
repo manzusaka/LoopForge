@@ -239,6 +239,7 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 		"id": v.ID, "name": v.Name, "status": v.Status, "os": v.OS, "arch": v.Arch,
 		"runner_version": v.RunnerVersion, "labels": jsonBytes(v.Labels), "max_concurrency": v.MaxConcurrency,
 		"native_sandbox_available": v.NativeSandboxAvailable,
+		"microsandbox_available":   v.MicrosandboxAvailable,
 		"owner_user_id":            nullableInt64(v.OwnerUserID), "session_token_hash": v.SessionTokenHash,
 		"session_expires_at": v.SessionExpiresAt, "runtimes": jsonBytes(v.Runtimes),
 		"last_seen_at": v.LastSeenAt, "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
@@ -347,6 +348,7 @@ func runnerFromRow(row runnerRow) domain.Runner {
 		ID: row.ID, Name: row.Name, Status: row.Status, OS: row.OS, Arch: row.Arch,
 		RunnerVersion: row.RunnerVersion, MaxConcurrency: row.MaxConcurrency,
 		NativeSandboxAvailable: row.NativeSandboxAvailable,
+		MicrosandboxAvailable:  row.MicrosandboxAvailable,
 		AllowPrivilegedSandbox: row.AllowPrivilegedSandbox,
 		SessionTokenHash:       row.SessionTokenHash,
 	}
@@ -455,6 +457,7 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 	}
 	updates := map[string]any{
 		"native_sandbox_available": report.NativeSandboxAvailable,
+		"microsandbox_available":   report.MicrosandboxAvailable,
 		"status":                   domain.RunnerStatusOnline, "last_seen_at": now, "runtimes": string(raw),
 		"session_expires_at": sessionExpiresAt, "updated_at": now,
 	}

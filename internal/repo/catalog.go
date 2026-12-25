@@ -584,6 +584,9 @@ func (r *CatalogRepo) PutSandbox(v domain.SandboxProfile) error {
 		}
 		v.ID, v.ProjectID = DefaultSandboxProfileID, ""
 	}
+	if err := domain.ValidateSandboxAssets(v); err != nil {
+		return err
+	}
 	if err := domain.ValidateEnvironmentVariables(v.Environment); err != nil {
 		return fmt.Errorf("sandbox environment: %w", err)
 	}
@@ -1248,7 +1251,7 @@ func normalizeSandboxProfile(profile domain.SandboxProfile) domain.SandboxProfil
 	profile.DockerfileID = ""
 	// Each driver keeps only its own recipe, so switching drivers drops the
 	// other one instead of failing the save.
-	if profile.Driver != domain.SandboxDriverDocker {
+	if !domain.SandboxDockerRecipeDriver(profile.Driver) {
 		profile.Dockerfile = nil
 		profile.Privileged = false
 		profile.DependencyCache = false

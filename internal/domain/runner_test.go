@@ -7,7 +7,7 @@ import (
 )
 
 func TestFrozenNativeSandboxCarriesLegacyEnvironmentVariables(t *testing.T) {
-	for _, driver := range []string{"native", "seatbelt", "bwrap", "docker", "local"} {
+	for _, driver := range []string{"native", "seatbelt", "bwrap", "docker", "microsandbox", "local"} {
 		t.Run(driver, func(t *testing.T) {
 			raw := `{
 				"profile":{"driver":"` + driver + `","environment":{"HTTPS_PROXY":"inline"}},
@@ -34,6 +34,26 @@ func TestFrozenNativeSandboxCarriesLegacyEnvironmentVariables(t *testing.T) {
 // TestPublicRunnerTaskScrubsMultiRepositoryTokens verifies that management
 // responses strip GitToken from every repository entry (legacy single field
 // and the multi-repository list) and never mutate the caller's task.
+func TestRunnerSupportsMicrosandbox(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		runner Runner
+		want   bool
+	}{
+		{name: "online Linux with capability", runner: Runner{Status: "online", OS: "linux", MicrosandboxAvailable: true}, want: true},
+		{name: "old runner omits capability", runner: Runner{Status: "online", OS: "linux"}, want: false},
+		{name: "capability disabled", runner: Runner{Status: "online", OS: "linux", MicrosandboxAvailable: false}, want: false},
+		{name: "offline", runner: Runner{Status: "offline", OS: "linux", MicrosandboxAvailable: true}, want: false},
+		{name: "non Linux", runner: Runner{Status: "online", OS: "darwin", MicrosandboxAvailable: true}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.runner.SupportsMicrosandbox(); got != tc.want {
+				t.Fatalf("SupportsMicrosandbox() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPublicRunnerTaskScrubsMultiRepositoryTokens(t *testing.T) {
 	task := RunnerTask{
 		ID: "task-1",

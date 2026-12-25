@@ -125,13 +125,26 @@ func (e *Engine) planAutoAssignCandidate(candidate *autoAssignCandidate, wf doma
 
 func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) bool {
 	if c.runner.ID == "" {
-		if driver == domain.SandboxDriverDocker {
+		switch driver {
+		case domain.SandboxDriverDocker:
 			return !e.executes() || runtime.DockerReady()
+		case domain.SandboxDriverMicrosandbox:
+			return e.executes() && microsandboxPlatformAvailable()
+		default:
+			return e.executes() && runtime.NativeSandboxAvailable(driver)
 		}
-		return e.executes() && runtime.NativeSandboxAvailable(driver)
 	}
 	// Repository and credential support were checked before native isolation.
-	return driver == domain.SandboxDriverDocker || c.runner.SupportsNativeSandbox(driver)
+	switch driver {
+	case domain.SandboxDriverDocker:
+		return true
+	case domain.SandboxDriverMicrosandbox:
+		// A heartbeat may revoke capability after this candidate was assembled.
+		current, ok := e.repo.Runner(c.runner.ID)
+		return ok && current.SupportsMicrosandbox()
+	default:
+		return c.runner.SupportsNativeSandbox(driver)
+	}
 }
 
 func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefinition, ec domain.TelemetryContext, repositories []domain.RepositoryContext, input string, preflight bool) ([]autoAssignCandidate, domain.SandboxProfile, string, error) {

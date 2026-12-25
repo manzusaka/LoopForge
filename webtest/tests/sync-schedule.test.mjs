@@ -186,6 +186,42 @@ test('schedule form switches job kind and timing and sends validated assistant a
   assert.match(app.document.querySelector('#scheduleJobList').textContent, /每小时/);
 });
 
+test('schedule form saves and returns an optional Microsandbox override', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.router.put('/api/schedule-jobs', call => ({ ...call.body }));
+  app.evaluate(`
+    state.projectFilter='project-1';
+    state.data.sandboxes=[
+      {id:'micro',name:'Project Micro',projectId:'project-1',driver:'microsandbox'},
+      {id:'shared-micro',name:'Shared Micro',projectId:'other',shared:true,driver:'microsandbox'},
+      {id:'private-micro',name:'Private Micro',projectId:'other',driver:'microsandbox'}
+    ];
+    state.data.scheduleJobs=[];
+    fillScheduleJobForm({id:'job-micro',projectId:'project-1',name:'Micro',skipDispatch:true,assistantPrompt:'x',sandboxProfileId:'micro'});
+  `);
+  const form = app.document.querySelector('#scheduleJobForm');
+  const select = form.elements.sandboxProfileId;
+  assert.equal(select.value, 'micro');
+  assert.equal(select.options[0].value, '');
+  assert.equal([...select.options].some(option => option.value === 'private-micro'), false);
+  form.dispatchEvent(new app.window.Event('submit', { bubbles: true, cancelable: true }));
+  await settle(4);
+  assert.equal(app.router.calls.find(call => call.method === 'PUT' && call.path === '/api/schedule-jobs').body.sandboxProfileId, 'micro');
+
+  app.evaluate(`fillScheduleJobForm({id:'job-micro',projectId:'project-1',name:'Micro',skipDispatch:true,assistantPrompt:'x',sandboxProfileId:''})`);
+  assert.equal(select.value, '');
+  form.dispatchEvent(new app.window.Event('submit', { bubbles: true, cancelable: true }));
+  await settle(4);
+  assert.equal(app.router.calls.filter(call => call.method === 'PUT' && call.path === '/api/schedule-jobs').at(-1).body.sandboxProfileId, '');
+
+  app.evaluate(`fillScheduleJobForm({id:'job-micro',projectId:'project-1',name:'Micro',skipDispatch:true,assistantPrompt:'x',sandboxProfileId:'deleted-micro'})`);
+  const missing = [...select.options].find(option => option.value === 'deleted-micro');
+  assert.equal(select.value, 'deleted-micro');
+  assert.equal(missing.disabled, true);
+  assert.match(missing.textContent, /已不可用/);
+});
+
 test('an AI job is started and stopped from its row, not the editor', async (t) => {
   const app = await loadApp();
   t.after(app.close);

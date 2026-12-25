@@ -41,6 +41,10 @@ type SOPSandboxCandidate struct {
 func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinition, ec *domain.TelemetryContext, repositories []domain.RepositoryContext, input, workspaceSandboxID string, preflight bool) (domain.SandboxProfile, string, error) {
 	runner, _ := e.repo.Runner(ec.ExecutionRunnerID)
 	nativeAvailable := runner.SupportsNativeSandbox
+	microsandboxAvailable := func() bool {
+		current, ok := e.repo.Runner(ec.ExecutionRunnerID)
+		return ok && current.SupportsMicrosandbox()
+	}
 	dockerAvailable := true
 	var poolLabel string
 	if ec.ExecutionPool == domain.ExecutionModeCloud && !ec.ExecutionPinned && ec.ParentRunID == "" {
@@ -55,15 +59,26 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 				return sopNativeRunnerSupports(runner, driver, wf, repositories)
 			})
 		}
+		microsandboxAvailable = func() bool {
+			// Capability may be revoked by a heartbeat while the Agent decides.
+			return slices.ContainsFunc(e.eligiblePoolRunners(poolLabel), func(runner domain.Runner) bool {
+				return sopMicrosandboxRunnerSupports(runner, wf, repositories)
+			})
+		}
 	} else if ec.ExecutionRunnerID == "" && ec.ExecutionPool != domain.ExecutionModeCloud && e.executes() {
 		nativeAvailable = runtime.NativeSandboxAvailable
+		microsandboxAvailable = microsandboxPlatformAvailable
 		dockerAvailable = runtime.DockerReady()
 	}
 	supported := func(profile domain.SandboxProfile) bool {
-		if profile.Driver == domain.SandboxDriverDocker {
+		switch profile.Driver {
+		case domain.SandboxDriverDocker:
 			return dockerAvailable && !profile.Privileged
+		case domain.SandboxDriverMicrosandbox:
+			return microsandboxAvailable() && !profile.Privileged
+		default:
+			return nativeAvailable(profile.Driver)
 		}
-		return nativeAvailable(profile.Driver)
 	}
 	bind := func(profile domain.SandboxProfile) bool {
 		if poolLabel == "" || profile.Driver == domain.SandboxDriverDocker {
@@ -71,6 +86,9 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 		}
 		// The set of online machines may have changed during the model call.
 		compatible := func(runner domain.Runner) bool {
+			if profile.Driver == domain.SandboxDriverMicrosandbox {
+				return sopMicrosandboxRunnerSupports(runner, wf, repositories)
+			}
 			return sopNativeRunnerSupports(runner, profile.Driver, wf, repositories)
 		}
 		target, ok := e.repo.Runner(ec.ExecutionRunnerID)
@@ -91,12 +109,19 @@ func (e *Engine) selectSOPSandboxForTargets(ctx context.Context, wf domain.Workf
 	if err != nil {
 		return domain.SandboxProfile{}, "", err
 	}
+	fallbackReason := ""
 	if preferred != "" {
 		profile, err := e.repo.ConversationSandbox(ec.ProjectID, preferred)
-		if err != nil || profile.Privileged || !supported(profile) || (bind != nil && !bind(profile)) {
+		if err != nil || profile.Privileged {
 			return domain.SandboxProfile{}, "", fmt.Errorf("当前执行机器或项目无法使用仓库首选沙箱 %q，请更新仓库配置或在 LOOP 中明确指定沙箱", preferred)
 		}
-		return profile, "使用仓库首选沙箱 " + profile.ID, nil
+		if supported(profile) && (bind == nil || bind(profile)) {
+			return profile, fmt.Sprintf("使用仓库首选沙箱 %s（%s）", profile.ID, profile.Driver), nil
+		}
+		if profile.Driver != domain.SandboxDriverMicrosandbox {
+			return domain.SandboxProfile{}, "", fmt.Errorf("当前执行机器或项目无法使用仓库首选沙箱 %q，请更新仓库配置或在 LOOP 中明确指定沙箱", preferred)
+		}
+		fallbackReason = fmt.Sprintf("仓库首选 %s（%s）不兼容当前执行机器，已回退", profile.ID, profile.Driver)
 	}
 	choices := e.repo.ConversationSandboxes(ec.ProjectID)
 	choices = slices.DeleteFunc(choices, func(profile domain.SandboxProfile) bool { return !supported(profile) })
@@ -153,6 +178,9 @@ func (e *Engine) selectSOPSandboxForTargets(ctx context.Context, wf domain.Workf
 		case len(choices) == 1:
 			source = "自动选择使用唯一可用的沙箱"
 		}
+		if fallbackReason != "" {
+			source += "；" + fallbackReason
+		}
 		return profile, source + " " + profile.ID, nil
 	}
 	return domain.SandboxProfile{}, "", fmt.Errorf("当前项目和执行机器没有可用的 LOOP 沙箱")
@@ -171,6 +199,12 @@ func (e *Engine) repositorySandboxPreference(projectID string, repositories []do
 		preferred = definition.PreferredSandboxID
 	}
 	return preferred, nil
+}
+
+func sopMicrosandboxRunnerSupports(runner domain.Runner, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext) bool {
+	return runner.SupportsMicrosandbox() &&
+		(len(wf.ProjectCredentialIDs) == 0 || runner.SupportsProjectCredentials()) &&
+		runnerRepositoryCapabilityError(runner, repositories) == nil
 }
 
 func sopNativeRunnerSupports(runner domain.Runner, driver string, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext) bool {

@@ -274,6 +274,7 @@ func (h *scheduleHandlers) bindSharedSchedule(c *gin.Context, job *domain.Schedu
 	job.ParameterValues = values
 	job.AssistantPrompt = ""
 	job.References = domain.CloneAssistantReferences(v.References)
+	job.SandboxProfileID = v.SandboxProfileID
 	if job.Name == "" {
 		job.Name = v.Name
 	}

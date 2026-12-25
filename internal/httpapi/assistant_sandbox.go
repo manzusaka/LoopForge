@@ -20,8 +20,8 @@ func (h *assistantHandlers) sessionSandbox(c *gin.Context) {
 		return
 	}
 	s, ok := h.repo.AssistantSession(ownerID, c.Param("id"))
-	if !ok || s.ProjectID == "" || s.Shared || s.RunID != "" {
-		c.JSON(403, gin.H{"error": "仅普通项目会话可以选择运行环境"})
+	if !ok || s.Shared || s.RunID != "" {
+		c.JSON(403, gin.H{"error": "仅普通会话可以选择运行环境"})
 		return
 	}
 	var body struct {
@@ -39,6 +39,10 @@ func (h *assistantHandlers) sessionSandbox(c *gin.Context) {
 		profile, err := h.repo.ConversationSandbox(s.ProjectID, id)
 		if err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		if s.ProjectID == "" && !profile.Shared {
+			c.JSON(403, gin.H{"error": "个人对话仅可以选择共享的沙箱配置"})
 			return
 		}
 		id = profile.ID
