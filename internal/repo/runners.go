@@ -351,6 +351,7 @@ func runnerFromRow(row runnerRow) domain.Runner {
 		MicrosandboxAvailable:  row.MicrosandboxAvailable,
 		AllowPrivilegedSandbox: row.AllowPrivilegedSandbox,
 		SessionTokenHash:       row.SessionTokenHash,
+		MicrosandboxChecking:   row.MicrosandboxChecking,
 	}
 	if row.DisplayName != "" {
 		v.Name = row.DisplayName
@@ -381,6 +382,16 @@ func runnerFromRow(row runnerRow) domain.Runner {
 		t := *row.LastSeenAt
 		v.LastSeenAt = &t
 	}
+	if len(row.MicrosandboxReadiness) > 0 {
+		var report domain.MicrosandboxReadiness
+		if err := json.Unmarshal(row.MicrosandboxReadiness, &report); err == nil {
+			v.MicrosandboxReadiness = &report
+		}
+	}
+	if row.MicrosandboxCheckedAt != nil {
+		t := *row.MicrosandboxCheckedAt
+		v.MicrosandboxReadiness = microsandboxReadinessCheckedAt(v.MicrosandboxReadiness, t)
+	}
 	if row.Created != nil {
 		v.CreatedAt = *row.Created
 	}
@@ -388,6 +399,51 @@ func runnerFromRow(row runnerRow) domain.Runner {
 		v.UpdatedAt = *row.Updated
 	}
 	return v
+}
+
+// microsandboxReadinessCheckedAt keeps the persisted report's CheckedAt in
+// sync with the dedicated column: the two are written together by heartbeat
+// and manual refresh, and the stale check reads the column-backed timestamp.
+func microsandboxReadinessCheckedAt(report *domain.MicrosandboxReadiness, checkedAt time.Time) *domain.MicrosandboxReadiness {
+	if report == nil {
+		return nil
+	}
+	copied := *report
+	copied.CheckedAt = checkedAt
+	return &copied
+}
+
+// applyMicrosandboxReadinessValues fills the shared report columns: a nil
+// report leaves the previous report untouched.
+func applyMicrosandboxReadinessValues(updates map[string]any, report *domain.MicrosandboxReadiness) error {
+	if report == nil {
+		return nil
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	updates["microsandbox_readiness"] = raw
+	updates["microsandbox_checked_at"] = report.CheckedAt
+	updates["microsandbox_available"] = report.Ready()
+	return nil
+}
+
+// SaveMicrosandboxReadiness persists one readiness report and settles the
+// manual refresh marker. A nil report only updates the marker.
+func (r *RunnersRepo) SaveMicrosandboxReadiness(id string, report *domain.MicrosandboxReadiness, checking bool) error {
+	updates := map[string]any{"microsandbox_checking": checking, "updated_at": time.Now().UTC()}
+	if err := applyMicrosandboxReadinessValues(updates, report); err != nil {
+		return err
+	}
+	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrRunnerNotFound
+	}
+	return nil
 }
 
 func (r *RunnersRepo) Runners() []domain.Runner {
@@ -461,6 +517,14 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 		"status":                   domain.RunnerStatusOnline, "last_seen_at": now, "runtimes": string(raw),
 		"session_expires_at": sessionExpiresAt, "updated_at": now,
 	}
+	// A readiness report replaces the persisted one; a heartbeat without one
+	// (old daemon) keeps the previous report and its checked-at timestamp.
+	// A daemon that stopped checking reports Checking=false and settles the
+	// manual refresh marker through this channel too.
+	if err := applyMicrosandboxReadinessValues(updates, report.MicrosandboxReadiness); err != nil {
+		return err
+	}
+	updates["microsandbox_checking"] = report.MicrosandboxChecking
 	if version := strings.TrimSpace(report.Version); version != "" {
 		updates["runner_version"] = version
 	}

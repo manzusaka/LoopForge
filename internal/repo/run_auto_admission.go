@@ -24,7 +24,10 @@ type AutoAssignPlan struct {
 type AutoAssignEvaluator struct {
 	EvaluateAutoRun       func(run domain.Run, targetBucket string, runner *domain.Runner) (AutoAssignPlan, bool)
 	CheckAutoRunReachable func(run domain.Run, now time.Time) (failReason string)
-	OnAutoRunFailed       func(runID string)
+	// CheckPinnedRunReachable evaluates a queued run waiting on one fixed
+	// machine (quota bucket runner:<id>). A non-empty reason fails the run.
+	CheckPinnedRunReachable func(run domain.Run, runner *domain.Runner, now time.Time) (failReason string)
+	OnAutoRunFailed         func(runID string)
 }
 
 func validProjectAutoRun(run domain.Run) bool {
@@ -104,7 +107,7 @@ func (r *RunsRepo) EnqueueProjectAutoRun(run domain.Run) error {
 		if err := r.persistRun(tx, run, runRow{}); err != nil {
 			return err
 		}
-		return appendAdmissionRunEvent(tx, run.ID, "run.queued", queuedMessage(runAdmissionBucketKey(run)), now)
+		return appendAdmissionRunEvent(tx, run.ID, "run.queued", queuedRunMessage(run), now)
 	}, r.admissionTxOptions()...)
 }
 
@@ -189,7 +192,136 @@ func (r *RunsRepo) PromoteQueuedRunsWithAuto(eval *AutoAssignEvaluator) ([]strin
 	if eval != nil && eval.CheckAutoRunReachable != nil {
 		errs = append(errs, r.failUnreachableAutoRuns(elastic, eval))
 	}
+	if eval != nil && eval.CheckPinnedRunReachable != nil {
+		errs = append(errs, r.failUnreachablePinnedRuns(eval))
+	}
 	return promoted, errors.Join(errs...)
+}
+
+// failUnreachablePinnedRuns fails queued runs that wait on one fixed machine
+// and can no longer start on it: offline beyond the grace period, or (for
+// Microsandbox runs) readiness that no longer passes. The engine callback
+// decides; this function only writes the terminal state and event.
+func (r *RunsRepo) failUnreachablePinnedRuns(eval *AutoAssignEvaluator) error {
+	var errs []error
+	now := time.Now().UTC()
+	var rows []runRow
+	if err := r.DB.Where("status = ? AND quota_bucket LIKE ?", "queued", runnerBucketPrefix+"%").
+		Order("queue_entered_at, created_at, id").Find(&rows).Error; err != nil {
+		return err
+	}
+	runnerCache := map[string]*domain.Runner{}
+	for _, row := range rows {
+		var runner *domain.Runner
+		if id := strings.TrimPrefix(*row.QuotaBucket, runnerBucketPrefix); id != "" {
+			if cached, ok := runnerCache[id]; ok {
+				runner = cached
+			} else if current, found := r.runners.runnerRow(id); found {
+				runner = &current
+				runnerCache[id] = runner
+			}
+		}
+		reason := eval.CheckPinnedRunReachable(runFromRow(row), runner, now)
+		if reason == "" {
+			continue
+		}
+		failed := false
+		err := r.DB.Transaction(func(tx *gorm.DB) error {
+			failed = false
+			result := tx.Model(&runRow{}).Where("id = ? AND status = ? AND quota_bucket = ? AND revision = ?",
+				row.ID, "queued", *row.QuotaBucket, row.Revision).Updates(map[string]any{
+				"status": "failed", "admission_state": "unstarted", "revision": gorm.Expr("revision + 1"), "updated_at": now,
+			})
+			if result.Error != nil || result.RowsAffected == 0 {
+				return result.Error
+			}
+			failed = true
+			return appendAdmissionRunEvent(tx, row.ID, domain.RunEventFailed, reason, now)
+		}, r.admissionTxOptions()...)
+		if err != nil {
+			errs = append(errs, err)
+		} else if failed && eval.OnAutoRunFailed != nil {
+			eval.OnAutoRunFailed(row.ID)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RequeueAutoRunAfterLaunchFailure re-queues an auto-assigned run whose
+// machine failed the pre-launch readiness recheck before any VM started.
+// The run keeps its FIFO position (queue_entered_at is preserved), the failed
+// machine is recorded in ExcludedRunnerIDs until a fresh passing report
+// arrives, and an execution.unbound event explains the reassignment.
+// It returns false when the run does not qualify for the rebind and must fail
+// on its node instead.
+func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, reason string, now time.Time) (bool, error) {
+	bucket := runnerBucketPrefix + runnerID
+	var requeued bool
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		requeued = false
+		if err := lockAdmissionGate(r.deps, tx, bucket); err != nil {
+			return err
+		}
+		var row runRow
+		if err := tx.Where("id = ?", runID).Take(&row).Error; err != nil {
+			return err
+		}
+		run := runFromRow(row)
+		ec := run.ExecutionContext
+		if row.Status != "running" || ec.ExecutionPool != domain.ExecutionPoolProjectAuto ||
+			ec.ExecutionRunnerID != runnerID || ec.WorkflowRunnerPinned || run.IsWorkspace() {
+			return nil
+		}
+		var attempted int64
+		if err := tx.Model(&runNodeRow{}).Where("run_id = ? AND (status <> ? OR attempt > 0)", runID, "pending").
+			Count(&attempted).Error; err != nil {
+			return err
+		}
+		if attempted > 0 {
+			return nil
+		}
+		if !slices.Contains(ec.ExcludedRunnerIDs, runnerID) {
+			ec.ExcludedRunnerIDs = append(ec.ExcludedRunnerIDs, runnerID)
+		}
+		if ec.ExcludedRunnerAt == nil {
+			ec.ExcludedRunnerAt = map[string]time.Time{}
+		}
+		ec.ExcludedRunnerAt[runnerID] = now
+		ec.ExecutionRunnerID = ""
+		ec.ExecutionMode = ""
+		ec.RunnerWorkspaceLayout = ""
+		queueEntered := run.QueueEnteredAt
+		if queueEntered.IsZero() {
+			queueEntered = now
+		}
+		// A targeted header update keeps the lease and workspace columns the
+		// engine owns; queue_entered_at stays untouched to preserve the FIFO
+		// position in the elastic queue.
+		result := tx.Model(&runRow{}).Where("id = ? AND status = ? AND revision = ?", runID, "running", row.Revision).
+			Updates(map[string]any{
+				"status": "queued", "admission_state": "queued",
+				"quota_bucket": projectAutoBucketPrefix + ec.ProjectID, "quota_project_id": ec.ProjectID,
+				"quota_exempt": false, "execution_context": jsonBytes(ec),
+				"owner_instance_id": "", "lease_until": nil, "execution_generation": 0,
+				"cancel_requested": false, "pause_requested": false,
+				"revision": gorm.Expr("revision + 1"), "updated_at": now,
+			})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		machine := runnerID
+		if runner, found := r.runners.runnerRow(runnerID); found && runner.Name != "" {
+			machine = runner.Name
+		}
+		message := fmt.Sprintf("执行机器 %s Microsandbox 启动前复检未通过：%s，重新分配兼容机器", machine, reason)
+		if err := appendAdmissionRunEventWithCode(tx, runID, domain.RunEventExecutionUnbound, message,
+			domain.RunRecoverySandboxNotReady, now); err != nil {
+			return err
+		}
+		requeued = true
+		return nil
+	}, r.admissionTxOptions()...)
+	return requeued, err
 }
 
 const autoQueuePageSize = 20

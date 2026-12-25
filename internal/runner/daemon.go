@@ -183,6 +183,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	d.refreshRuntimes(ctx)
+	// The background readiness loop keeps the latest structured Microsandbox
+	// report fresh; heartbeats push every finished round to the server.
+	readinessCtx, cancelReadiness := context.WithCancel(ctx)
+	defer cancelReadiness()
+	d.startReadinessLoop(readinessCtx)
 	claimCtx, cancelClaim := context.WithCancel(ctx)
 	defer cancelClaim()
 	d.cancelClaimLoop = cancelClaim
@@ -359,6 +364,7 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 	if name == "" {
 		name = "runner"
 	}
+	readiness, _ := d.latestReadinessReport()
 	resp, err := d.client.Register(ctx, d.cfg.BootstrapToken, RegisterRequest{
 		RunnerID:               runnerID,
 		Name:                   name,
@@ -370,6 +376,7 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
 		MicrosandboxAvailable:  runtime.MicrosandboxAvailable(),
+		MicrosandboxReadiness:  readiness,
 	})
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
@@ -502,7 +509,23 @@ func (d *Daemon) wakeHeartbeat() {
 	}
 }
 
+// startReadinessLoop launches the local Microsandbox readiness loop. Every
+// finished round wakes the heartbeat so the server receives the report
+// immediately.
+func (d *Daemon) startReadinessLoop(ctx context.Context) {
+	runtime.StartMicrosandboxReadinessLoop(ctx, func(report *domain.MicrosandboxReadiness) {
+		d.wakeHeartbeat()
+	})
+}
+
+// latestReadinessReport returns the newest finished readiness round and
+// whether another round is currently in progress.
+func (d *Daemon) latestReadinessReport() (*domain.MicrosandboxReadiness, bool) {
+	return runtime.ReadinessSnapshot()
+}
+
 func (d *Daemon) heartbeat(ctx context.Context) {
+	readiness, checking := d.latestReadinessReport()
 	req := HeartbeatRequest{
 		Status:                 "idle",
 		RunningTasks:           int(atomic.LoadInt32(&d.running)),
@@ -511,6 +534,8 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
 		MicrosandboxAvailable:  runtime.MicrosandboxAvailable(),
 	}
+	req.MicrosandboxReadiness = readiness
+	req.MicrosandboxChecking = checking
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()
 		req.MaxConcurrency = &concurrency
@@ -950,7 +975,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 	}
 	sandbox, release, err := d.acquireExecutionTaskSandbox(ctx, task)
 	if err != nil {
-		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err)}
+		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err), recoveryState: sandboxLaunchRecoveryState(err)}
 	}
 	defer release()
 	if task.Invocation != nil {
@@ -1035,7 +1060,7 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 	}
 	sandbox, release, err := d.acquireExecutionTaskSandbox(ctx, task)
 	if err != nil {
-		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err)}, nil
+		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err), recoveryState: sandboxLaunchRecoveryState(err)}, nil
 	}
 	defer release()
 	checkoutCtx := taskRepositoryContext(ctx, task, sandbox, inv)
@@ -1728,7 +1753,7 @@ func (d *Daemon) defaultWorkspace(taskID string) string {
 }
 
 // runnerVersion is reported at registration; it matches the module build.
-var runnerVersion = domain.RunnerVersionDockerExit
+var runnerVersion = domain.RunnerVersionMicrosandbox
 
 // Version returns the runner build version reported at registration.
 func Version() string { return runnerVersion }

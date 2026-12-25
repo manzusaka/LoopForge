@@ -96,6 +96,7 @@ async function refreshRunners(silent){
     state.cloudPool=def?.cloudPool||null;
     state.minRunnerVersion=def?.minRunnerVersion||'';
     state.minPrivilegedSandboxRunnerVersion=def?.minPrivilegedSandboxRunnerVersion||'';
+    state.minMicrosandboxRunnerVersion=def?.minMicrosandboxRunnerVersion||'';
     renderRunnersView();
   }catch(e){if(!silent)toast(e.message)}
 }
@@ -188,12 +189,62 @@ function runnerLoadHTML(runner){
   if(runner.cloudPool)parts.push(lfT(`云端池 ${Number(runner.cloudPoolOnline)||0} 台在线`,`Cloud pool: ${Number(runner.cloudPoolOnline)||0} online`));
   return parts.length?`<small class="runner-load">${parts.join(' · ')}</small>`:'';
 }
+// The server derives microsandboxState (same rules as admission); the local
+// version gate only covers payloads from servers older than the field.
+function runnerMicrosandboxState(r){
+  const min=(r.minMicrosandboxRunnerVersion)||state.minMicrosandboxRunnerVersion;
+  if(r.microsandboxState)return r.microsandboxState;
+  if(min&&!runnerVersionAtLeast(r.runnerVersion,min))return 'upgrade_runner';
+  return 'unknown';
+}
+function runnerMicrosandboxBadgeHTML(state){
+  const map={
+    ready:{tone:'success',label:lfT('已就绪','Ready')},
+    not_ready:{tone:'warn',label:lfT('未就绪','Not ready')},
+    upgrade_runner:{tone:'warn',label:lfT('需升级 Runner','Runner upgrade required')},
+    unsupported:{tone:'neutral',label:lfT('不支持 Microsandbox（仅限 Linux KVM）','No Microsandbox (Linux KVM only)')},
+    stale:{tone:'warn',label:lfT('检测结果已过期','Result stale')},
+    checking:{tone:'info',label:lfT('检测中','Checking')},
+    unknown:{tone:'neutral',label:lfT('未上报就绪检测','No readiness report')},
+  };
+  const meta=map[state]||map.unknown;
+  return `<span class="hui-badge" data-tone="${meta.tone}" data-size="sm"><span class="hui-badge-label">${escapeHTML(meta.label)}</span></span>`;
+}
+function runnerMicrosandboxCheckTitle(key){
+  const map={os_arch:lfT('OS/架构','OS/arch'),runner_version:lfT('Runner 版本','Runner version'),kvm:lfT('Linux KVM（/dev/kvm）','Linux KVM (/dev/kvm)'),runtime:lfT('本机 Microsandbox 运行时','Local Microsandbox runtime'),docker:lfT('本机 Docker 构建环境','Local Docker build environment')};
+  return map[key]||key;
+}
+function runnerMicrosandboxCheckStatusHTML(check){
+  if(check.status==='passed')return `<span class="msb-check-ok">${lfT('通过','Passed')}${check.version?` · ${escapeHTML(check.version)}`:''}</span>`;
+  if(check.status==='not_applicable')return `<span class="msb-check-na">${lfT('–','–')}</span>`;
+  if(check.status==='timeout')return `<span class="msb-check-bad">${lfT('检测超时','Check timed out')}</span>`;
+  return `<span class="msb-check-bad">${escapeHTML(check.reason||lfT('未通过','Failed'))}</span>`;
+}
+function runnerMicrosandboxHTML(r){
+  const state=runnerMicrosandboxState(r);
+  const report=r.microsandboxReadiness;
+  const problems=r.microsandboxProblems!=null?r.microsandboxProblems:(report?((report.checks||[]).filter(c=>c.status==='failed'||c.status==='timeout').length):0);
+  const summary=state==='not_ready'&&problems>0?lfT(`未就绪 · ${problems} 项问题`,`Not ready · ${problems} problem${problems===1?'':'s'}`):'';
+  const checkedAt=report?.checkedAt?`<small>${escapeHTML(runnerLastSeen(report.checkedAt))}</small>`:'';
+  const offline=r.status==='offline'?`<span class="hui-badge" data-tone="warn" data-size="sm"><span class="hui-badge-label">${lfT('机器离线','Machine offline')}</span></span>`:'';
+  const checking=r.microsandboxChecking||runnerMicrosandboxRefreshPending.has(r.id)?`<span class="hui-badge" data-tone="info" data-size="sm"><span class="hui-badge-label">${lfT('检测中','Checking')}</span></span>`:'';
+  const minVersion=r.minMicrosandboxRunnerVersion||state.minMicrosandboxRunnerVersion;
+  const versionOK=!minVersion||runnerVersionAtLeast(r.runnerVersion,minVersion);
+  const canRefresh=r.canRefreshMicrosandbox&&r.status==='online'&&versionOK&&!runnerMicrosandboxRefreshPending.has(r.id);
+  const rows=(report?.checks||[]).map(c=>`<li class="msb-check-row"><span class="msb-check-name">${escapeHTML(runnerMicrosandboxCheckTitle(c.key))}</span>${runnerMicrosandboxCheckStatusHTML(c)}${c.fix?`<small class="msb-check-fix">${escapeHTML(c.fix)}</small>`:''}</li>`).join('');
+  const details=rows?`<details class="msb-checks"><summary>${lfT('检查项与修复建议','Checks and fixes')}</summary><ul>${rows}</ul></details>`:'';
+  return `<div class="runner-msb${state==='ready'?' is-ready':''}">
+    <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${runnerMicrosandboxBadgeHTML(state)}${summary?`<span class="msb-summary">${escapeHTML(summary)}</span>`:''}${checkedAt}${offline}${checking}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
+    ${details}
+  </div>`;
+}
 function runnerStatusLabel(status,lastSeen){
   const label=status==='online'?lfT('在线','Online'):status==='offline'?lfT('离线','Offline'):(status||lfT('未知','Unknown'));
   const style=status==='online'?' online':status==='offline'?' offline':'';
   const seen=lastSeen?` title="${escapeHTML(runnerLastSeen(lastSeen))}"`:'';
   return `<span class="runner-status${style}"${seen}><i aria-hidden="true"></i>${escapeHTML(label)}</span>`;
 }
+const runnerMicrosandboxRefreshPending=new Set();
 const runnerCLILabels={'claude-code':'Claude Code','codex':'Codex','codebuddy':'CodeBuddy',opencode:'OpenCode',cursor:'Cursor CLI',agy:'Antigravity',kimi:'Kimi Code',pi:'Pi',dsh:'DeepSeek Harness',zcode:'ZCode'};
 // Getters: the page language is read when the copy is shown, not when this file loads.
 const runnerAuthLabel={get local(){return lfT('账号登录','Account login')},personal:'API Key'};
@@ -375,6 +426,7 @@ function platformRunnerCardHTML(runner,isDefault,canSetDefault){
       ${runnerStatusLabel(runner.status)}
       <span class="runner-platform-sep" aria-hidden="true"></span>
       ${limit}
+      ${runnerMicrosandboxBadgeHTML(runner.microsandboxState||'unknown')}
       ${runnerPrivilegedSandboxHTML(runner,runner.canEditLimit,true)}
       ${canSetDefault?`<button type="button" class="button small ${isDefault?'ghost':'hui-btn-soft'}" data-runner-platform-default>${isDefault?'清除项目默认':'设为项目默认'}</button>`:''}
     </div>
@@ -476,6 +528,8 @@ function renderRunnersView(){
     }else{
       text=lfT('在平台云端执行','Runs in the platform cloud');
     }
+    const readyCount=runners.filter(r=>runnerMicrosandboxState(r)==='ready').length;
+    if(readyCount>0)text+=lfT(` · ${readyCount} 台 Microsandbox 就绪`,` · ${readyCount} Microsandbox ready`);
     poolStatus.textContent=text;poolStatus.classList.toggle('warn',warn);
   }
   const focusedMenu=document.activeElement?.dataset.runnerRuntimeMenu;
@@ -535,6 +589,7 @@ function renderRunnersView(){
         ${cliRows?`<div class="runner-runtime-heading"><span>CLI</span><button class="runner-auth-help" type="button" data-runner-auth-help aria-label="${lfT('模型认证说明','Model authentication help')}" aria-haspopup="dialog">${lfT('模型认证','Model auth')} ${huiIcon('info')}</button></div>`:''}
         ${cliSection}
       </div>
+      ${runnerMicrosandboxHTML(r)}
       <div class="runner-card-foot">
         <div class="runner-card-settings">${settingsItems}</div>
         ${toolButtons||defaultButtons?`<div class="runner-card-action">${toolButtons?`<div class="runner-card-tools">${toolButtons}</div>`:''}${defaultButtons?`<div class="runner-card-defaults">${defaultButtons}</div>`:''}</div>`:''}
@@ -605,6 +660,9 @@ function renderRunnersView(){
   list.querySelectorAll('[data-runner-check-update]').forEach(btn=>{
     btn.onclick=()=>checkRunnerUpdate(btn.dataset.runnerCheckUpdate);
     if(!btn.disabled&&btn.dataset.runnerCheckUpdate===focusedUpdate)btn.focus({preventScroll:true});
+  });
+  list.querySelectorAll('[data-runner-msb-refresh]').forEach(btn=>{
+    btn.onclick=()=>refreshRunnerMicrosandbox(btn.dataset.runnerMsbRefresh);
   });
   [platformHost,list].forEach(el=>el&&window.AgentFlowHarnessIcons?.hydrate?.(el));
   if(!runnerRefreshTimer)runnerRefreshTimer=setInterval(()=>{
@@ -933,6 +991,27 @@ function runnerMaintenancePath(id,provider,status=false){
   if(provider)params.set('provider',provider);
   if(status)params.set('status','1');
   return `/api/runners/${encodeURIComponent(id)}/maintenance${params.size?'?'+params.toString():''}`;
+}
+// refreshRunnerMicrosandbox triggers one read-only readiness round and keeps
+// polling until the runner's checking marker clears. Offline and permission
+// failures surface the API's own message.
+async function refreshRunnerMicrosandbox(id){
+  if(runnerMicrosandboxRefreshPending.has(id))return;
+  runnerMicrosandboxRefreshPending.add(id);
+  renderRunnersView();
+  try{
+    await api(`/api/runners/${encodeURIComponent(id)}/microsandbox/readiness/refresh${state.runnerProjectId?`?projectId=${encodeURIComponent(state.runnerProjectId)}`:''}`,{method:'POST',silent:true});
+    for(let i=0;i<20;i++){
+      await new Promise(resolve=>setTimeout(resolve,2000));
+      await refreshRunners(true);
+      const runner=(state.runners||[]).find(r=>r.id===id);
+      if(!runner||!runner.microsandboxChecking)break;
+    }
+  }catch(err){toast(err.message,'err',5000)}
+  finally{
+    runnerMicrosandboxRefreshPending.delete(id);
+    renderRunnersView();
+  }
 }
 async function checkRunnerUpdate(id){
   if(runnerMaintenancePending.has(id))return;

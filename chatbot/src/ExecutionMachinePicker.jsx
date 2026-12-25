@@ -57,6 +57,13 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
   const sandbox = chat.workspaceSandbox;
   const sandboxType = sandboxDriverPresentation(sandbox?.driver);
   const sandboxLabel = sandbox?.id ? `${sandboxType.label}-${sandbox.id}` : "";
+  // Same semantics as the machine card: server-derived Microsandbox state.
+  const msbReady =
+    known && runnerId && machine
+      ? (machine.microsandboxState || "unknown") === "ready"
+      : false;
+  const msbProblems =
+    known && runnerId && machine ? machine.microsandboxProblems || 0 : 0;
 
   if (locked)
     return (
@@ -90,15 +97,36 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
               ? "暂无在线机器"
               : "由平台分配和托管",
         },
-        ...(chat.availableMachines || []).map((row) => ({
-          id: row.id,
-          label: row.name || row.id,
-          icon: "monitor",
-          description: [
-            row.ownerUserId && row.ownerUserId !== chat.user?.id ? "项目共享" : "",
-            row.status === "online" ? "在线" : "离线，执行前需启动",
-          ].filter(Boolean).join(" · "),
-        })),
+        ...(chat.availableMachines || []).map((row) => {
+          const msbState = row.microsandboxState || "unknown";
+          const msbLabel =
+            msbState === "ready"
+              ? uiText("Microsandbox 就绪", "Microsandbox ready")
+              : msbState === "not_ready"
+                ? uiText(
+                    `缺少 Microsandbox 依赖（${row.microsandboxProblems || 0}）`,
+                    `Microsandbox dependencies missing (${row.microsandboxProblems || 0})`,
+                  )
+                : msbState === "upgrade_runner"
+                  ? uiText("需升级 Runner", "Runner upgrade required")
+                  : msbState === "checking"
+                    ? uiText("Microsandbox 检测中", "Microsandbox checking")
+                    : msbState === "stale"
+                      ? uiText("检测结果已过期", "Result stale")
+                      : msbState === "unsupported"
+                        ? uiText("不支持 Microsandbox", "No Microsandbox")
+                        : "";
+          return {
+            id: row.id,
+            label: row.name || row.id,
+            icon: "monitor",
+            description: [
+              row.ownerUserId && row.ownerUserId !== chat.user?.id ? "项目共享" : "",
+              row.status === "online" ? "在线" : "离线，执行前需启动",
+              msbLabel,
+            ].filter(Boolean).join(" · "),
+          };
+        }),
       ]
     : [];
 

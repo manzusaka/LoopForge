@@ -55,9 +55,15 @@ type TelemetryContext struct {
 	// nodes to disk. Empty is the legacy per-node layout; shared gives every
 	// node in a new Run the same repository and Git index.
 	RunnerWorkspaceLayout string `json:"runnerWorkspaceLayout,omitempty"`
-	IssueNumber           int    `json:"issueNumber,omitempty"`
-	TaskID                string `json:"taskId,omitempty"`
-	ScheduleJobID         string `json:"scheduleJobId,omitempty"`
+	// ExcludedRunnerIDs lists machines whose pre-launch readiness recheck
+	// failed for this auto-assigned run. Candidates with a report that is not
+	// newer than their ExcludedRunnerAt entry are skipped until a fresh,
+	// passing report arrives.
+	ExcludedRunnerIDs []string             `json:"excludedRunnerIds,omitempty"`
+	ExcludedRunnerAt  map[string]time.Time `json:"excludedRunnerAt,omitempty"`
+	IssueNumber       int                  `json:"issueNumber,omitempty"`
+	TaskID            string               `json:"taskId,omitempty"`
+	ScheduleJobID     string               `json:"scheduleJobId,omitempty"`
 	// ScheduleSandboxProfileID is the explicit override captured by this dispatch.
 	// It is intentionally transient and never persisted as run telemetry.
 	ScheduleSandboxProfileID string `json:"-"`

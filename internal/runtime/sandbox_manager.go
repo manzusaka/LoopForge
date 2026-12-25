@@ -110,6 +110,9 @@ func (m *Manager) open(ctx context.Context, id, dir string, profile domain.Sandb
 	if docker, ok := sandbox.(*dockerSandbox); ok {
 		docker.imageCache = m.imageCache
 	}
+	if msb, ok := sandbox.(*msbSandbox); ok {
+		msb.imageCache = m.imageCache
+	}
 	return &managedSandbox{Sandbox: sandbox, slots: m.slots, lock: lock, ephemeral: ephemeral, workspace: workspace, credentials: credentials}, nil
 }
 
@@ -534,6 +537,8 @@ func createDriverSandbox(ctx context.Context, kind, id, workspace string, profil
 		return createBwrap(id, workspace, profile, requirements)
 	case "docker":
 		return createDocker(ctx, id, workspace, profile, requirements, dockerfile)
+	case domain.SandboxDriverMicrosandbox:
+		return createMicrosandbox(ctx, id, workspace, profile, requirements, dockerfile)
 	default:
 		return nil, fmt.Errorf("unsupported %s driver %q", kind, profile.Driver)
 	}

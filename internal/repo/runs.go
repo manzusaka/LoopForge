@@ -450,8 +450,30 @@ func (r *RunsRepo) RunView(id string) (domain.Run, bool) {
 				return domain.Run{}, false
 			}
 		}
-		if run.FailedBeforeAutoAssignment() {
+		if run.Status == "failed" {
+			// Admission-time failures (elastic or pinned queue) explain the
+			// terminal state; only admission failures write run.failed.
 			if err := r.loadRunViewEvent(&run, domain.RunEventFailed, "seq DESC"); err != nil {
+				return domain.Run{}, false
+			}
+		}
+		if run.Status == "failed" {
+			// A launch failure after admission (resource exhaustion, a pinned
+			// machine that cannot start) carries its own user-facing banner.
+			if err := r.loadRunViewEvent(&run, domain.RunEventLaunchFailed, "seq DESC"); err != nil {
+				return domain.Run{}, false
+			}
+		}
+		if run.Status == "queued" {
+			// Queued runs surface the latest queue explanation first.
+			if err := r.loadRunViewEvent(&run, "run.queued", "seq DESC"); err != nil {
+				return domain.Run{}, false
+			}
+		}
+		switch run.Status {
+		case "queued", "running", "waiting":
+			// A pre-launch recheck rebind explains why the machine changed.
+			if err := r.loadRunViewEvent(&run, domain.RunEventExecutionUnbound, "seq DESC"); err != nil {
 				return domain.Run{}, false
 			}
 		}
@@ -462,6 +484,16 @@ func (r *RunsRepo) RunView(id string) (domain.Run, bool) {
 		}
 	}
 	return run, true
+}
+
+// AppendRunEvent records one run timeline event from outside a run write
+// (e.g. a launch failure reported by a runner task). The event is visible in
+// run detail views and analytics.
+func (r *RunsRepo) AppendRunEvent(runID, eventType, message, code string) error {
+	now := time.Now().UTC()
+	return r.DB.Transaction(func(tx *gorm.DB) error {
+		return appendAdmissionRunEventWithCode(tx, runID, eventType, message, code, now)
+	})
 }
 
 func (r *RunsRepo) loadRunViewEvent(run *domain.Run, kind, order string) error {

@@ -318,6 +318,17 @@ func (r *RunsRepo) RunWouldQueueOnAdmission(run domain.Run) (bool, error) {
 	return s.wouldQueue(key, run.ID, limit)
 }
 
+// queuedRunMessage explains why a queued run is waiting. Microsandbox runs
+// queue behind ready machines' capacity, so the reason names that constraint
+// instead of the generic pool wording.
+func queuedRunMessage(run domain.Run) string {
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil &&
+		snapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+		return "等待兼容机器容量（Microsandbox 就绪机器名额已满）"
+	}
+	return queuedMessage(runAdmissionBucketKey(run))
+}
+
 func queuedMessage(key string) string {
 	if strings.HasPrefix(key, runnerBucketPrefix) {
 		return "等待执行机器可用运行名额"
@@ -505,11 +516,15 @@ func releaseRunAdmission(tx *gorm.DB, runID, eventMessage string) error {
 }
 
 func appendAdmissionRunEvent(tx *gorm.DB, runID, eventType, message string, now time.Time) error {
+	return appendAdmissionRunEventWithCode(tx, runID, eventType, message, "", now)
+}
+
+func appendAdmissionRunEventWithCode(tx *gorm.DB, runID, eventType, message, code string, now time.Time) error {
 	var seq int64
 	if err := tx.Model(&runEventRow{}).Select("COALESCE(MAX(seq), -1) + 1").Where("run_id = ?", runID).Scan(&seq).Error; err != nil {
 		return err
 	}
-	ev := domain.RunEvent{ID: fmt.Sprintf("adm-%d-%d", now.UnixNano(), seq), RunID: runID, Type: eventType, Message: message, Timestamp: now}
+	ev := domain.RunEvent{ID: fmt.Sprintf("adm-%d-%d", now.UnixNano(), seq), RunID: runID, Type: eventType, Message: message, Code: code, Timestamp: now}
 	return tx.Create(&runEventRow{RunID: runID, Seq: seq, EventID: ev.ID, Type: ev.Type, Message: ev.Message, Payload: jsonBytes(ev), Ts: &now}).Error
 }
 

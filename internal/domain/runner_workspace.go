@@ -38,6 +38,10 @@ const (
 	RunnerWorkspaceOperationLoginModels       = "login_models"
 	RunnerWorkspaceOperationSSHHostKeyProbe   = "ssh_host_key_probe"
 	RunnerWorkspaceOperationConversationCLI   = "conversation_process"
+	// RunnerWorkspaceOperationReadiness triggers a read-only Microsandbox
+	// readiness check round on the runner. It is dispatched ahead of the
+	// workspace root check like the other maintenance operations.
+	RunnerWorkspaceOperationReadiness = "microsandbox_readiness"
 )
 
 // RunnerSSHKnownHostsWireLimit is the encoded allowance for the optional

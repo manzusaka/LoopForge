@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,9 @@ type PlatformRunnerStatus struct {
 	Load            *RunnerLoad `json:"load"`
 
 	AllowPrivilegedSandbox bool `json:"allowPrivilegedSandbox"`
+	// MicrosandboxState is the platform execution node's derived readiness
+	// state, filled by the HTTP layer from its own readiness report.
+	MicrosandboxState string `json:"microsandboxState,omitempty"`
 }
 
 // RunnerTask states. LEASED sits between QUEUED and RUNNING so a claim that
@@ -199,6 +203,11 @@ const RunnerVersionRunLimitConcurrency = "0.13.7"
 // stopped, independently of the host-side docker exec client's exit status.
 const RunnerVersionDockerExit = "0.13.8"
 
+// RunnerVersionMicrosandbox is the first runner that reports the structured
+// Microsandbox readiness report (background readiness loop) and implements
+// the microsandbox sandbox driver.
+const RunnerVersionMicrosandbox = "0.14.0"
+
 const (
 	RunnerDockerExitConfirmed   = "confirmed"
 	RunnerDockerExitUnconfirmed = "unconfirmed"
@@ -340,6 +349,11 @@ type RunnerHeartbeat struct {
 	Runtimes               []RunnerRuntime `json:"runtimes,omitempty"`
 	NativeSandboxAvailable bool            `json:"nativeSandboxAvailable"`
 	MicrosandboxAvailable  bool            `json:"microsandboxAvailable"`
+	// MicrosandboxReadiness is the latest structured readiness report from the
+	// runner's background check. Older daemons omit it.
+	MicrosandboxReadiness *MicrosandboxReadiness `json:"microsandboxReadiness,omitempty"`
+	// MicrosandboxChecking reports a readiness check in progress on the runner.
+	MicrosandboxChecking bool `json:"microsandboxChecking,omitempty"`
 }
 
 type Runner struct {
@@ -356,6 +370,11 @@ type Runner struct {
 	// MicrosandboxAvailable is explicitly reported by the daemon. Older Runners
 	// omit it and therefore never qualify as Microsandbox targets.
 	MicrosandboxAvailable bool `json:"microsandboxAvailable"`
+	// MicrosandboxReadiness is the latest persisted structured readiness
+	// report. Older Runners leave it nil so the derived state is "unknown".
+	MicrosandboxReadiness *MicrosandboxReadiness `json:"microsandboxReadiness,omitempty"`
+	// MicrosandboxChecking reports a readiness check in progress on the runner.
+	MicrosandboxChecking bool `json:"microsandboxChecking"`
 	// RunLimit caps both admitted top-level LOOPs and concurrent tasks on a
 	// personal machine. Each is counted separately. 0 means unlimited.
 	RunLimit   int             `json:"runLimit"`
@@ -393,10 +412,175 @@ func PublicRunners(items []Runner) []Runner {
 	return out
 }
 
-// SupportsMicrosandbox requires an online Linux runner with an explicit
-// capability report. Missing reports from old Runners are false.
+// SupportsMicrosandbox requires an online Linux runner whose latest readiness
+// report passed every check. Missing reports from old Runners never qualify.
 func (r Runner) SupportsMicrosandbox() bool {
-	return r.MicrosandboxAvailable && r.OS == "linux" && r.Status == "online"
+	return r.MicrosandboxReadinessState(time.Now()) == MicrosandboxStateReady &&
+		r.OS == "linux" && r.Status == "online"
+}
+
+// MicrosandboxCheckKey names the five readiness checks reported by a runner.
+const (
+	MicrosandboxCheckOSArch        = "os_arch"
+	MicrosandboxCheckRunnerVersion = "runner_version"
+	MicrosandboxCheckKVM           = "kvm"
+	MicrosandboxCheckRuntime       = "runtime"
+	MicrosandboxCheckDocker        = "docker"
+)
+
+const (
+	MicrosandboxCheckPassed        = "passed"
+	MicrosandboxCheckFailed        = "failed"
+	MicrosandboxCheckTimeout       = "timeout"
+	MicrosandboxCheckNotApplicable = "not_applicable"
+)
+
+// MicrosandboxCheck is one readiness probe result. A non-passed check always
+// carries a reason and, when actionable, a fix hint.
+type MicrosandboxCheck struct {
+	Key     string `json:"key"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Fix     string `json:"fix,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// MicrosandboxReadiness is one completed readiness check round. Ready() is the
+// single admission criterion; timeout never counts as passed.
+type MicrosandboxReadiness struct {
+	StartedAt  time.Time           `json:"startedAt"`
+	CheckedAt  time.Time           `json:"checkedAt"`
+	DurationMs int64               `json:"durationMs"`
+	Checks     []MicrosandboxCheck `json:"checks"`
+}
+
+func (r *MicrosandboxReadiness) Check(key string) MicrosandboxCheck {
+	if r == nil {
+		return MicrosandboxCheck{Key: key, Status: MicrosandboxCheckFailed}
+	}
+	for _, check := range r.Checks {
+		if check.Key == key {
+			return check
+		}
+	}
+	return MicrosandboxCheck{Key: key, Status: MicrosandboxCheckFailed}
+}
+
+// Ready reports whether all five checks passed.
+func (r *MicrosandboxReadiness) Ready() bool {
+	if r == nil || len(r.Checks) == 0 {
+		return false
+	}
+	for _, check := range r.Checks {
+		if check.Status != MicrosandboxCheckPassed {
+			return false
+		}
+	}
+	return true
+}
+
+// Problems counts the failed and timed-out checks shown on the machine card.
+func (r *MicrosandboxReadiness) Problems() int {
+	if r == nil {
+		return 0
+	}
+	var problems int
+	for _, check := range r.Checks {
+		if check.Status == MicrosandboxCheckFailed || check.Status == MicrosandboxCheckTimeout {
+			problems++
+		}
+	}
+	return problems
+}
+
+// Summary renders the not-ready reason list shared by server admission
+// messages and the frontend.
+func (r *MicrosandboxReadiness) Summary() string {
+	if r == nil {
+		return "尚未上报就绪检测结果"
+	}
+	if r.Ready() {
+		return ""
+	}
+	var parts []string
+	for _, check := range r.Checks {
+		switch check.Status {
+		case MicrosandboxCheckPassed, MicrosandboxCheckNotApplicable:
+			continue
+		case MicrosandboxCheckTimeout:
+			parts = append(parts, MicrosandboxCheckTitle(check.Key)+"检测超时")
+		default:
+			parts = append(parts, MicrosandboxCheckTitle(check.Key)+cmp.Or(check.Reason, "未通过"))
+		}
+	}
+	if len(parts) == 0 {
+		return "就绪检测未通过"
+	}
+	return strings.Join(parts, "；")
+}
+
+// MicrosandboxCheckTitle renders a human-readable check name in Chinese; it
+// feeds Summary() and frontend labels.
+func MicrosandboxCheckTitle(key string) string {
+	switch key {
+	case MicrosandboxCheckOSArch:
+		return "操作系统/架构"
+	case MicrosandboxCheckRunnerVersion:
+		return "Runner 版本"
+	case MicrosandboxCheckKVM:
+		return "Linux KVM（/dev/kvm）"
+	case MicrosandboxCheckRuntime:
+		return "本机 Microsandbox 运行时"
+	case MicrosandboxCheckDocker:
+		return "本机 Docker 构建环境"
+	default:
+		return key
+	}
+}
+
+// MicrosandboxState is the server-side derived readiness state. Display and
+// admission decisions only trust it, never the raw boolean report.
+type MicrosandboxState string
+
+const (
+	MicrosandboxStateUnknown       MicrosandboxState = "unknown"
+	MicrosandboxStateUpgradeRunner MicrosandboxState = "upgrade_runner"
+	MicrosandboxStateUnsupported   MicrosandboxState = "unsupported"
+	MicrosandboxStateStale         MicrosandboxState = "stale"
+	MicrosandboxStateChecking      MicrosandboxState = "checking"
+	MicrosandboxStateReady         MicrosandboxState = "ready"
+	MicrosandboxStateNotReady      MicrosandboxState = "not_ready"
+)
+
+// MicrosandboxReadinessTTL is how long a persisted readiness report stays
+// trustworthy. Stale reports never gate admission, independently of the
+// runner's online status.
+const MicrosandboxReadinessTTL = 30 * time.Minute
+
+// MicrosandboxReadinessState derives the visible readiness state with a fixed
+// precedence: version gate, missing report, unsupported OS, checking, stale,
+// ready, not_ready. It deliberately ignores Status so the readiness badge and
+// the online badge stay independent.
+func (r Runner) MicrosandboxReadinessState(now time.Time) MicrosandboxState {
+	if !versionAtLeast(r.RunnerVersion, RunnerVersionMicrosandbox) {
+		return MicrosandboxStateUpgradeRunner
+	}
+	if r.MicrosandboxReadiness == nil {
+		return MicrosandboxStateUnknown
+	}
+	if r.MicrosandboxReadiness.Check(MicrosandboxCheckOSArch).Status != MicrosandboxCheckPassed {
+		return MicrosandboxStateUnsupported
+	}
+	if r.MicrosandboxChecking {
+		return MicrosandboxStateChecking
+	}
+	if r.MicrosandboxReadiness.CheckedAt.IsZero() || now.Sub(r.MicrosandboxReadiness.CheckedAt) > MicrosandboxReadinessTTL {
+		return MicrosandboxStateStale
+	}
+	if r.MicrosandboxReadiness.Ready() {
+		return MicrosandboxStateReady
+	}
+	return MicrosandboxStateNotReady
 }
 
 func (r Runner) SharedWithProject(projectID string) bool {
@@ -448,6 +632,10 @@ func (r Runner) SupportsWorkBranchSync() bool {
 func (r Runner) SupportsReportedOutputs() bool {
 	return versionAtLeast(r.RunnerVersion, RunnerVersionReportedOutputs)
 }
+
+// RunnerVersionAtLeast compares dotted numeric versions; malformed input is
+// older. Exported for the runner-side readiness probes.
+func RunnerVersionAtLeast(have, want string) bool { return versionAtLeast(have, want) }
 
 // versionAtLeast compares dotted numeric versions; malformed input is older.
 func versionAtLeast(have, want string) bool {

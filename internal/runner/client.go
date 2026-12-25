@@ -127,16 +127,17 @@ func runnerResponseError(method, path string, status int, payload []byte) error 
 // ---------- endpoints ----------
 
 type RegisterRequest struct {
-	RunnerID               string                 `json:"runnerId,omitempty"`
-	Name                   string                 `json:"name"`
-	OS                     string                 `json:"os"`
-	Arch                   string                 `json:"arch"`
-	Version                string                 `json:"version"`
-	Labels                 []string               `json:"labels,omitempty"`
-	MaxConcurrency         int                    `json:"maxConcurrency"`
-	Runtimes               []domain.RunnerRuntime `json:"runtimes,omitempty"`
-	NativeSandboxAvailable bool                   `json:"nativeSandboxAvailable"`
-	MicrosandboxAvailable  bool                   `json:"microsandboxAvailable"`
+	RunnerID               string                        `json:"runnerId,omitempty"`
+	Name                   string                        `json:"name"`
+	OS                     string                        `json:"os"`
+	Arch                   string                        `json:"arch"`
+	Version                string                        `json:"version"`
+	Labels                 []string                      `json:"labels,omitempty"`
+	MaxConcurrency         int                           `json:"maxConcurrency"`
+	Runtimes               []domain.RunnerRuntime        `json:"runtimes,omitempty"`
+	NativeSandboxAvailable bool                          `json:"nativeSandboxAvailable"`
+	MicrosandboxAvailable  bool                          `json:"microsandboxAvailable"`
+	MicrosandboxReadiness  *domain.MicrosandboxReadiness `json:"microsandboxReadiness,omitempty"`
 }
 
 type RegisterResponse struct {

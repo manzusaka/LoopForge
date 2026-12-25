@@ -3379,10 +3379,20 @@ function renderRunDetail(r){
   const focusNr=focusNode?(r.nodes?.[focusNode.id]||{}):nr;
   if(r.status==='queued'){
     host.querySelector('[data-cancel-run]')?.replaceChildren(document.createTextNode('取消排队'));
+    const unbound=runUnboundCalloutHTML(r);
+    if(unbound)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',unbound);
     host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',queuedRunCalloutHTML(r));
-  }else if(r.status==='failed'&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode){
+  }else if(r.status==='failed'){
+    const launchFailed=runLaunchFailureCalloutHTML(r);
+    if(launchFailed)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',launchFailed);
+  }
+  if(r.status==='failed'&&!runLaunchFailureCalloutHTML(r)){
     const reason=(r.events||[]).findLast(event=>event.type==='run.failed')?.message;
-    if(reason)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>自动分配失败</b><p>${escapeHTML(reason)}</p></div>`);
+    if(reason){
+      const elastic=r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
+      const title=elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
+      host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>${title}</b><p>${escapeHTML(reason)}</p></div>`);
+    }
   }else if(!nonSOP&&r.pauseRequested){
     const header=host.querySelector('.run-detail-header');header?.insertAdjacentHTML('afterend',canDecideRun(r)?pausedRunPanelHTML(r,{advanced:!issueExecutionBlocked(ctx.issue)}):runReadOnlyHTML(r));
     host.querySelector('.node-inspector .approval-callout')?.remove();
@@ -4326,10 +4336,37 @@ function runExecutionChipHTML(r){
 }
 function queuedRunCalloutHTML(r){
   const ec=r.executionContext||{};
-  let queue='平台所有项目共用名额，默认 10 条，平台管理员可调整。';
-  if(ec.executionPool==='project-auto'&&!ec.executionMode)queue='系统会选择兼容且有空余名额的执行机器。';
-  else if(r.concurrencyExempt)queue='此机器的所有共享项目共用本机名额。';
-  return `<div class="approval-callout queued-run-callout"><b>排队中，获得运行名额后自动启动</b><p>${queue}失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。</p></div>`;
+  // The latest run.queued event (e.g. "等待兼容机器容量（Microsandbox 就绪机器名额已满）")
+  // explains this queue precisely; fall back to the pool-based text.
+  const queued=(r.events||[]).findLast?.(event=>event.type==='run.queued')?.message
+    ||[...(r.events||[])].reverse().find(event=>event.type==='run.queued')?.message;
+  let queue=queued||'排队原因见下方说明。';
+  if(!queued){
+    if(ec.executionPool==='project-auto'&&!ec.executionMode)queue='系统会选择兼容且有空余名额的执行机器。';
+    else if(r.concurrencyExempt)queue='此机器的所有共享项目共用本机名额。';
+    else queue='平台所有项目共用名额，默认 10 条，平台管理员可调整。';
+  }
+  return `<div class="approval-callout queued-run-callout"><b>排队中，获得运行名额后自动启动</b><p>${escapeHTML(queue)}失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。</p></div>`;
+}
+
+// runLaunchFailureCalloutHTML renders the latest launch-failure banner: a
+// physical resource shortage stops the run outright, a pre-launch recheck
+// failure on a pinned machine needs a repair-then-retry.
+function runLaunchFailureCalloutHTML(r){
+  const event=(r.events||[]).findLast?.(event=>event.type==='run.launch_failed')
+    ||[...(r.events||[])].reverse().find(event=>event.type==='run.launch_failed');
+  if(!event)return '';
+  const resource=event.code==='sandbox_resources_exhausted';
+  return `<div class="approval-callout launch-failed-callout"><b>${resource?lfT('宿主机物理资源不足，已直接停止','Host out of resources; the run stopped'):lfT('Microsandbox 启动前复检未通过','Microsandbox pre-launch recheck failed')}</b><p>${escapeHTML(event.message)}</p></div>`;
+}
+
+// runUnboundCalloutHTML renders the machine-reassignment banner of an
+// auto-assigned run whose machine failed the pre-launch recheck.
+function runUnboundCalloutHTML(r){
+  const event=(r.events||[]).findLast?.(event=>event.type==='execution.unbound')
+    ||[...(r.events||[])].reverse().find(event=>event.type==='execution.unbound');
+  if(!event)return '';
+  return `<div class="approval-callout unbound-callout"><b>${lfT('已更换执行机器','Execution machine reassigned')}</b><p>${escapeHTML(lfT(`已更换执行机器，原因：${event.message}`,`Machine reassigned: ${event.message}`))}</p></div>`;
 }
 async function deleteRun(id){
   if(!id)return;
