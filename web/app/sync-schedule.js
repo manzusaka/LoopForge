@@ -959,7 +959,7 @@ async function saveScheduleJob(e,{runNow=false}={}){
     skipDispatch:assistant,
     notifications:assistant?notificationPayload(scheduleNotificationBindings):[],
     workflowId:assistant?'':f.elements.workflowId.value,
-    sandboxProfileId:f.elements.sandboxProfileId.value,
+    sandboxProfileId:f.elements.sandboxProfileId?f.elements.sandboxProfileId.value:'',
     useIssueWorkflow:assistant?false:!!f.elements.useIssueWorkflow.checked,
     source:assistant?'':(f.elements.source?f.elements.source.value:''),
     issueStatuses:assistant?[]:[...f.querySelectorAll('[name="issueStatus"]:checked')].map(cb=>cb.value),
