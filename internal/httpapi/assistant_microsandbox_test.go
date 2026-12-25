@@ -14,6 +14,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// readyRunnerMicrosandboxReport builds a fresh, fully passing readiness
+// report: admission decisions read the report, not the legacy boolean bit.
+func readyRunnerMicrosandboxReport() *domain.MicrosandboxReadiness {
+	checkedAt := time.Now().UTC().Add(-time.Minute)
+	return &domain.MicrosandboxReadiness{
+		StartedAt: checkedAt.Add(-time.Second), CheckedAt: checkedAt,
+		Checks: []domain.MicrosandboxCheck{
+			{Key: domain.MicrosandboxCheckOSArch, Status: domain.MicrosandboxCheckPassed, Version: "linux/amd64"},
+			{Key: domain.MicrosandboxCheckRunnerVersion, Status: domain.MicrosandboxCheckPassed, Version: domain.RunnerVersionMicrosandbox},
+			{Key: domain.MicrosandboxCheckKVM, Status: domain.MicrosandboxCheckPassed},
+			{Key: domain.MicrosandboxCheckRuntime, Status: domain.MicrosandboxCheckPassed, Version: "msb 0.8.6"},
+			{Key: domain.MicrosandboxCheckDocker, Status: domain.MicrosandboxCheckPassed, Version: "27.0"},
+		},
+	}
+}
+
 func TestConversationMicrosandboxChoicesFilterBeforePreference(t *testing.T) {
 	h, user, session := chatSandboxFixture(t)
 	micro := domain.SandboxProfile{ID: "conversation-micro", Name: "Conversation Micro", Toolchain: "go", ProjectID: "workbench", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM golang"}}
@@ -29,10 +45,10 @@ func TestConversationMicrosandboxChoicesFilterBeforePreference(t *testing.T) {
 		runner     domain.Runner
 		compatible bool
 	}{
-		{name: "online capable", runner: domain.Runner{Status: "online", OS: "linux", MicrosandboxAvailable: true, NativeSandboxAvailable: true}, compatible: true},
+		{name: "online capable", runner: domain.Runner{Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionMicrosandbox, MicrosandboxAvailable: true, NativeSandboxAvailable: true, MicrosandboxReadiness: readyRunnerMicrosandboxReport()}, compatible: true},
 		{name: "online unreported", runner: domain.Runner{Status: "online", OS: "linux", NativeSandboxAvailable: true}, compatible: false},
-		{name: "offline", runner: domain.Runner{Status: "offline", OS: "linux", MicrosandboxAvailable: true, NativeSandboxAvailable: true}, compatible: false},
-		{name: "non Linux", runner: domain.Runner{Status: "online", OS: "darwin", MicrosandboxAvailable: true, NativeSandboxAvailable: true}, compatible: false},
+		{name: "offline", runner: domain.Runner{Status: "offline", OS: "linux", MicrosandboxAvailable: true, NativeSandboxAvailable: true, MicrosandboxReadiness: readyRunnerMicrosandboxReport()}, compatible: false},
+		{name: "non Linux", runner: domain.Runner{Status: "online", OS: "darwin", MicrosandboxAvailable: true, NativeSandboxAvailable: true, MicrosandboxReadiness: readyRunnerMicrosandboxReport()}, compatible: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := tc.runner
@@ -131,12 +147,17 @@ func TestConversationAgentCannotSelectFilteredMicrosandbox(t *testing.T) {
 	if err := h.repo.PutSandbox(micro); err != nil {
 		t.Fatal(err)
 	}
-	runner := domain.Runner{ID: "agent-filtered-runner", Status: "online", OS: "linux", MicrosandboxAvailable: false}
+	runner := domain.Runner{ID: "agent-filtered-runner", Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionMicrosandbox, MicrosandboxAvailable: false}
 	if err := h.repo.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
 	session.ExecutionRunnerID = runner.ID
 	gateway := agentToolGateway{deps: h.deps}
+	// The workspace gate for a platform target reads the platform node's own
+	// readiness report; stub it so this test exercises the runner binding.
+	oldProbe := assistantMicrosandboxPlatformAvailable
+	assistantMicrosandboxPlatformAvailable = func() bool { return true }
+	t.Cleanup(func() { assistantMicrosandboxPlatformAvailable = oldProbe })
 	before := len(h.repo.Runs())
 	if _, err := gateway.bindConversationWorkspace(context.Background(), session, workspaceOpenChoice{SandboxID: micro.ID}); err == nil {
 		t.Fatal("Agent selected a Microsandbox that was filtered from its candidates")
@@ -146,6 +167,7 @@ func TestConversationAgentCannotSelectFilteredMicrosandbox(t *testing.T) {
 	}
 
 	runner.MicrosandboxAvailable = true
+	runner.MicrosandboxReadiness = readyRunnerMicrosandboxReport()
 	if err := h.repo.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +175,11 @@ func TestConversationAgentCannotSelectFilteredMicrosandbox(t *testing.T) {
 		t.Fatalf("compatible Agent selection failed: %v", err)
 	}
 	runner.MicrosandboxAvailable = false
+	// Capabilities broke: a real runner reports a failing round, which the
+	// freshness window honours immediately (a nil report would keep the last
+	// passing one for the TTL).
+	runner.MicrosandboxReadiness = readyRunnerMicrosandboxReport()
+	runner.MicrosandboxReadiness.Checks[4] = domain.MicrosandboxCheck{Key: domain.MicrosandboxCheckDocker, Status: domain.MicrosandboxCheckFailed, Reason: "Docker 构建环境不可用"}
 	if err := h.repo.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}

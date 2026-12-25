@@ -197,11 +197,11 @@ func processSandboxBinary(driver, requiredOS, osName, binaryName string) (string
 
 func (s *processSandbox) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if command.NetworkIsolated {
-		return "", fmt.Errorf("%w: 网络隔离命令执行需要非特权 Docker 沙箱", errProcessNotStarted)
+		return "", fmt.Errorf("%w: 网络隔离命令执行需要非特权 Docker 沙箱", ErrProcessNotStarted)
 	}
 	command, err := sandboxCommandEnvironment(ctx, command, s.profile.Environment)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	command = prepareNativeOpenCodeCommand(ctx, s, s.workspace, command, s.profile.Environment)
 	cmd, err := s.command(ctx, command, controlledBaseEnvironment(os.Environ()))

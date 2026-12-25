@@ -281,7 +281,7 @@ function workflowReadinessDetails(workflow,check){
   const issueBlock=issues.length?`<div class="sop-readiness-issues">${issues.map(issue=>{
     const blocker=issue.severity==='blocker';
     const item=`<li class="msb-issue-row"><b>${escapeHTML(issue.machineName||lfT('执行机器','Machine'))}</b><span>${escapeHTML(issue.message)}</span>${issue.fix?`<small>${escapeHTML(issue.fix)}</small>`:''}</li>`;
-    return blocker?`<details class="msb-issue-blocker" open><summary>${lfT('阻塞项','Blocker')}${issue.machineName?` · ${escapeHTML(issue.machineName)}`:''}</summary><ul>${item}</ul></details>`:`<ul class="msb-issue-warnings">${item}</ul>`;
+    return blocker?`<details class="msb-issue-blocker" open><summary>${lfT('阻塞项','Blocker')}${issue.machineName?` · ${escapeHTML(issue.machineName)}`:''}</summary><ul>${item}</ul></details>`:`<details class="msb-issue-warning"><summary>${lfT('提示','Notice')}${issue.machineName?` · ${escapeHTML(issue.machineName)}`:''}</summary><ul>${item}</ul></details>`;
   }).join('')}</div>`:'';
   return `${check.blocker?`<p class="sop-readiness-blocker"><b>${lfT('无法启动','Cannot start')}</b> ${escapeHTML(check.blocker)}</p>`:`<p><b>${pending?lfT('可以发起，仍有条件待核对','Can start with conditions to verify'):lfT('已通过运行前配置检查','Pre-run configuration check passed')}</b></p>`}
     <dl>${rows.map(([label,value])=>`<div><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(value)}</dd></div>`).join('')}</dl>

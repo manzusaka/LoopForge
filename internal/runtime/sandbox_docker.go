@@ -148,11 +148,11 @@ func (s *dockerSandbox) Exec(ctx context.Context, command CommandSpec, sink Even
 	}
 	if command.gitSSHRelay != nil {
 		if err := RefreshWorkspaceGitTools(ctx, s); err != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, &ConversationWorkspaceSetupError{Cause: err})
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, &ConversationWorkspaceSetupError{Cause: err})
 		}
 	}
 	if err := s.ensureStarted(ctx); err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, &ConversationWorkspaceSetupError{Cause: err})
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, &ConversationWorkspaceSetupError{Cause: err})
 	}
 	s.execGate.RLock()
 	out, err := s.execOnce(ctx, command, sink)
@@ -190,10 +190,10 @@ func (s *dockerSandbox) execOnce(ctx context.Context, command CommandSpec, sink 
 	}
 	command, err = sandboxCommandEnvironment(ctx, command, s.profile.Environment)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	if err := s.prepareCommandGitTools(ctx, command.environment); err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	command, cliPath, err := s.prepareSOPCLI(ctx, command)
 	if err != nil {
@@ -204,7 +204,7 @@ func (s *dockerSandbox) execOnce(ctx context.Context, command CommandSpec, sink 
 		stop, err := s.startGitSSHRelay(ctx, relay)
 		if err != nil {
 			if !relay.optional || ctx.Err() != nil {
-				return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+				return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 			}
 			command.environment = mergeEnvironmentMaps(command.environment)
 			workspaceGitSSHUnavailable(command.environment, err)
@@ -279,15 +279,15 @@ func (s *dockerSandbox) execOnce(ctx context.Context, command CommandSpec, sink 
 // model API network connectivity.
 func (s *dockerSandbox) execNetworkIsolated(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if s.profile.Privileged {
-		return "", fmt.Errorf("%w: 特权 Docker 沙箱不允许执行网络隔离门禁命令", errProcessNotStarted)
+		return "", fmt.Errorf("%w: 特权 Docker 沙箱不允许执行网络隔离门禁命令", ErrProcessNotStarted)
 	}
 	command, err := sandboxCommandEnvironment(ctx, command, s.profile.Environment)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	workspace, err := filepath.Abs(s.workspace)
 	if err != nil {
-		return "", fmt.Errorf("%w: sandbox workspace: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: sandbox workspace: %w", ErrProcessNotStarted, err)
 	}
 	image := strings.TrimSpace(s.builtImage)
 	var release func()
@@ -297,14 +297,14 @@ func (s *dockerSandbox) execNetworkIsolated(ctx context.Context, command Command
 		release, err = s.imageCache.retain(ctx, image)
 	}
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	defer release()
 	userSpec := ""
 	if os.Geteuid() != 0 {
 		configured, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format", "{{.Config.User}}", image).CombinedOutput()
 		if err != nil {
-			return "", fmt.Errorf("%w: inspect sandbox image user: %w: %s", errProcessNotStarted, err, strings.TrimSpace(string(configured)))
+			return "", fmt.Errorf("%w: inspect sandbox image user: %w: %s", ErrProcessNotStarted, err, strings.TrimSpace(string(configured)))
 		}
 		user, _, _ := strings.Cut(strings.TrimSpace(string(configured)), ":")
 		if user == "" || user == "root" || user == "0" {
@@ -317,12 +317,12 @@ func (s *dockerSandbox) execNetworkIsolated(ctx context.Context, command Command
 		// fallback already recorded when its container was created.
 		metadata, inspectErr := inspectDockerWorkspace(ctx, s.name)
 		if inspectErr != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, inspectErr)
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, inspectErr)
 		}
 		if metadata != nil {
 			skipStorage = metadata.limitsLabel == s.limits.labelValue(true)
 		} else if skipStorage, err = s.limits.skipStorageQuota(ctx); err != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 		}
 	}
 	gateName := dockerGateContainerName(s.id)

@@ -58,12 +58,20 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
   const sandboxType = sandboxDriverPresentation(sandbox?.driver);
   const sandboxLabel = sandbox?.id ? `${sandboxType.label}-${sandbox.id}` : "";
   // Same semantics as the machine card: server-derived Microsandbox state.
-  const msbReady =
-    known && runnerId && machine
-      ? (machine.microsandboxState || "unknown") === "ready"
-      : false;
-  const msbProblems =
-    known && runnerId && machine ? machine.microsandboxProblems || 0 : 0;
+  const msbState = known && runnerId && machine ? machine.microsandboxState || "unknown" : "";
+  const msbProblems = known && runnerId && machine ? machine.microsandboxProblems || 0 : 0;
+  const msbBadge =
+    msbState === "not_ready"
+      ? uiText(`Microsandbox 未就绪（${msbProblems}）`, `Microsandbox not ready (${msbProblems})`)
+      : msbState === "checking"
+        ? uiText("Microsandbox 检测中", "Microsandbox checking")
+        : msbState === "stale"
+          ? uiText("Microsandbox 检测结果已过期", "Microsandbox result stale")
+          : msbState === "upgrade_runner"
+            ? uiText("需升级 Runner", "Runner upgrade required")
+            : msbState === "unsupported"
+              ? uiText("不支持 Microsandbox", "No Microsandbox")
+              : "";
 
   if (locked)
     return (
@@ -80,6 +88,11 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
           >
             <HarnessIcon name={sandboxType.icon} size={13} interactive={false} />
             <span data-i18n-skip="">{sandbox.id}</span>
+          </span>
+        ) : null}
+        {msbBadge ? (
+          <span className="machine-sandbox" title={msbBadge}>
+            <span data-i18n-skip="">{msbBadge}</span>
           </span>
         ) : null}
       </span>

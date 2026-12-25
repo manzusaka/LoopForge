@@ -225,6 +225,22 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	if err != nil {
 		return out, err
 	}
+	if autoAssign && len(candidates) > 0 {
+		// When every compatible machine is at capacity the run will queue:
+		// say so up front instead of surprising the user after submit.
+		var sharedIDs []string
+		for _, candidate := range candidates {
+			if candidate.shared {
+				sharedIDs = append(sharedIDs, candidate.runner.ID)
+			}
+		}
+		if loads, loadErr := e.repo.LoadSnapshots(sharedIDs); loadErr == nil &&
+			len(rankAutoAssignCandidates(candidates, loads, e.repo.PlatformRunnerRunLimit())) == 0 {
+			out.Warnings = append(out.Warnings, lang.Text(
+				"兼容的执行机器当前并发已满，启动后将进入排队，任一兼容机器释放名额后自动开始运行。",
+				"All compatible machines are at capacity. The run queues and starts automatically once a machine frees a slot."))
+		}
+	}
 	out.AutoSandbox = wf.AutoSelectSandbox
 	out.Sandbox = cmp.Or(profile.Name, profile.ID)
 	if profile.ID == repo.GenericDockerSandboxID {
@@ -252,7 +268,7 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 			return out, errors.New(lang.Text("所选执行机器当前离线，请上线后重试或切换执行机器", "The selected runner is offline. Start it before retrying or select another runner."))
 		}
 		switch {
-		case profile.Driver == domain.SandboxDriverMicrosandbox && !runner.SupportsMicrosandbox():
+		case profile.Driver == domain.SandboxDriverMicrosandbox && !runner.MicrosandboxAdmissionReady(time.Now()):
 			// Pinned Microsandbox machines are reported as an expandable
 			// blocker with the concrete readiness reason, not a bare error.
 			reasons := MicrosandboxUnavailableReasons(runner, time.Now())

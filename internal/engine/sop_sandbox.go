@@ -43,7 +43,7 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 	nativeAvailable := runner.SupportsNativeSandbox
 	microsandboxAvailable := func() bool {
 		current, ok := e.repo.Runner(ec.ExecutionRunnerID)
-		return ok && current.SupportsMicrosandbox()
+		return ok && current.MicrosandboxAdmissionReady(time.Now())
 	}
 	dockerAvailable := true
 	var poolLabel string
@@ -202,7 +202,7 @@ func (e *Engine) repositorySandboxPreference(projectID string, repositories []do
 }
 
 func sopMicrosandboxRunnerSupports(runner domain.Runner, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext) bool {
-	return runner.SupportsMicrosandbox() &&
+	return runner.MicrosandboxAdmissionReady(time.Now()) &&
 		(len(wf.ProjectCredentialIDs) == 0 || runner.SupportsProjectCredentials()) &&
 		runnerRepositoryCapabilityError(runner, repositories) == nil
 }

@@ -414,6 +414,11 @@ function platformRunnerLabel(){
 function platformRunnerCardHTML(runner,isDefault,canSetDefault){
   const name=escapeHTML(platformRunnerLabel());
   const limit=runner.canEditLimit?runnerRunLimitHTML(runner,true):`<span class="runner-limit-label">${runnerConcurrencyLabel(runner)}</span>`;
+  // The platform node renders the same Microsandbox block as a Runner card:
+  // problems count, check list with fixes, checking marker and (admin-only)
+  // refresh. The platform is always version-current, so pass its own minimum
+  // as the version to satisfy the refresh version gate.
+  const msb=runnerMicrosandboxHTML({id:'platform',...runner,runnerVersion:runner.runnerVersion||runner.minMicrosandboxRunnerVersion});
   return `<article class="runner-card runner-platform-card panel ${isDefault?'is-default':''}">
     <div class="runner-platform-main">
       <span class="runner-machine-icon" aria-hidden="true">${huiIcon('server')}</span>
@@ -426,10 +431,10 @@ function platformRunnerCardHTML(runner,isDefault,canSetDefault){
       ${runnerStatusLabel(runner.status)}
       <span class="runner-platform-sep" aria-hidden="true"></span>
       ${limit}
-      ${runnerMicrosandboxBadgeHTML(runner.microsandboxState||'unknown')}
       ${runnerPrivilegedSandboxHTML(runner,runner.canEditLimit,true)}
       ${canSetDefault?`<button type="button" class="button small ${isDefault?'ghost':'hui-btn-soft'}" data-runner-platform-default>${isDefault?'清除项目默认':'设为项目默认'}</button>`:''}
     </div>
+    ${msb}
   </article>`;
 }
 function renderRunnersView(){
@@ -661,9 +666,11 @@ function renderRunnersView(){
     btn.onclick=()=>checkRunnerUpdate(btn.dataset.runnerCheckUpdate);
     if(!btn.disabled&&btn.dataset.runnerCheckUpdate===focusedUpdate)btn.focus({preventScroll:true});
   });
-  list.querySelectorAll('[data-runner-msb-refresh]').forEach(btn=>{
-    btn.onclick=()=>refreshRunnerMicrosandbox(btn.dataset.runnerMsbRefresh);
-  });
+  for(const scope of [platformHost,list]){
+    scope?.querySelectorAll('[data-runner-msb-refresh]').forEach(btn=>{
+      btn.onclick=()=>refreshRunnerMicrosandbox(btn.dataset.runnerMsbRefresh);
+    });
+  }
   [platformHost,list].forEach(el=>el&&window.AgentFlowHarnessIcons?.hydrate?.(el));
   if(!runnerRefreshTimer)runnerRefreshTimer=setInterval(()=>{
     if(!document.hidden&&activeViewName()==='runners'&&!runnerRuntimeTrigger&&!$('#confirmModal.open')&&!document.activeElement?.matches?.('[data-runner-run-limit],[data-platform-run-limit],[data-runner-auth],[data-runner-key-help]'))refreshRunners(true);
@@ -993,7 +1000,8 @@ function runnerMaintenancePath(id,provider,status=false){
   return `/api/runners/${encodeURIComponent(id)}/maintenance${params.size?'?'+params.toString():''}`;
 }
 // refreshRunnerMicrosandbox triggers one read-only readiness round and keeps
-// polling until the runner's checking marker clears. Offline and permission
+// polling until the runner's checking marker clears. The platform node polls
+// its own status payload (`state.platformRunner`). Offline and permission
 // failures surface the API's own message.
 async function refreshRunnerMicrosandbox(id){
   if(runnerMicrosandboxRefreshPending.has(id))return;
@@ -1004,7 +1012,7 @@ async function refreshRunnerMicrosandbox(id){
     for(let i=0;i<20;i++){
       await new Promise(resolve=>setTimeout(resolve,2000));
       await refreshRunners(true);
-      const runner=(state.runners||[]).find(r=>r.id===id);
+      const runner=id==='platform'?state.platformRunner:(state.runners||[]).find(r=>r.id===id);
       if(!runner||!runner.microsandboxChecking)break;
     }
   }catch(err){toast(err.message,'err',5000)}

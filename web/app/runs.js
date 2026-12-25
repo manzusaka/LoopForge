@@ -3389,8 +3389,12 @@ function renderRunDetail(r){
   if(r.status==='failed'&&!runLaunchFailureCalloutHTML(r)){
     const reason=(r.events||[]).findLast(event=>event.type==='run.failed')?.message;
     if(reason){
-      const elastic=r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
-      const title=elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
+      // Only runs that actually waited in an admission queue may claim the
+      // "queued machine wait" title; a run that failed on its second node
+      // never queued and needs a neutral headline.
+      const queued=!!r.queueEnteredAt||(r.events||[]).some(event=>event.type==='run.queued');
+      const elastic=queued&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
+      const title=!queued?lfT('运行失败','Run failed'):elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
       host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>${title}</b><p>${escapeHTML(reason)}</p></div>`);
     }
   }else if(!nonSOP&&r.pauseRequested){

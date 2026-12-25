@@ -366,7 +366,13 @@ func (h *runnersHandlers) platformRunnerStatus(ctx context.Context, projectID st
 			status.Status = domain.RunnerStatusOnline
 		}
 	}
-	status.MicrosandboxState = string(runtime.MicrosandboxPlatformState())
+	state := runtime.MicrosandboxPlatformState()
+	status.MicrosandboxState = string(state)
+	status.MicrosandboxReadiness = runtime.MicrosandboxPlatformReport()
+	status.MicrosandboxProblems = status.MicrosandboxReadiness.Problems()
+	status.MicrosandboxChecking = state == domain.MicrosandboxStateChecking
+	status.CanRefreshMicrosandbox = canEdit
+	status.MinMicrosandboxRunnerVersion = domain.RunnerVersionMicrosandbox
 	return status, nil
 }
 
@@ -865,16 +871,17 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 		return
 	}
 	var input struct {
-		RunnerID               string                 `json:"runnerId"`
-		Name                   string                 `json:"name"`
-		OS                     string                 `json:"os"`
-		Arch                   string                 `json:"arch"`
-		Version                string                 `json:"version"`
-		Labels                 []string               `json:"labels"`
-		MaxConcurrency         int                    `json:"maxConcurrency"`
-		Runtimes               []domain.RunnerRuntime `json:"runtimes"`
-		NativeSandboxAvailable bool                   `json:"nativeSandboxAvailable"`
-		MicrosandboxAvailable  bool                   `json:"microsandboxAvailable"`
+		RunnerID               string                        `json:"runnerId"`
+		Name                   string                        `json:"name"`
+		OS                     string                        `json:"os"`
+		Arch                   string                        `json:"arch"`
+		Version                string                        `json:"version"`
+		Labels                 []string                      `json:"labels"`
+		MaxConcurrency         int                           `json:"maxConcurrency"`
+		Runtimes               []domain.RunnerRuntime        `json:"runtimes"`
+		NativeSandboxAvailable bool                          `json:"nativeSandboxAvailable"`
+		MicrosandboxAvailable  bool                          `json:"microsandboxAvailable"`
+		MicrosandboxReadiness  *domain.MicrosandboxReadiness `json:"microsandboxReadiness"`
 	}
 	if !decode(c, &input) {
 		return
@@ -901,6 +908,14 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 		MicrosandboxAvailable:  input.MicrosandboxAvailable,
 		OwnerUserID:            owner,
 		LastSeenAt:             &now,
+	}
+	// Persist the report a fresh daemon registered with (if any) so the card
+	// and admission read a real readiness state instead of waiting one
+	// heartbeat cycle for the first report.
+	if input.MicrosandboxReadiness != nil {
+		report := *input.MicrosandboxReadiness
+		report.CheckedAt = now
+		runner.MicrosandboxReadiness = &report
 	}
 	existing, found := h.repo.Runner(strings.TrimSpace(input.RunnerID))
 	renew := found && existing.OwnerUserID == owner

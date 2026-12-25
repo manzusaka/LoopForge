@@ -29,16 +29,16 @@ func (s *localSandbox) Close(context.Context) error {
 }
 func (s *localSandbox) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if command.NetworkIsolated {
-		return "", fmt.Errorf("%w: 网络隔离命令执行需要非特权 Docker 沙箱", errProcessNotStarted)
+		return "", fmt.Errorf("%w: 网络隔离命令执行需要非特权 Docker 沙箱", ErrProcessNotStarted)
 	}
 	command, err := sandboxCommandEnvironment(ctx, command, s.environment)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	command = prepareNativeOpenCodeCommand(ctx, nil, s.workspace, command, s.environment)
 	cmd, err := s.command(ctx, command, controlledBaseEnvironment(os.Environ()))
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	return runCommand(cmd, sink, command)
 }

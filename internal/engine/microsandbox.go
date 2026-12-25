@@ -27,10 +27,14 @@ func MicrosandboxUnavailableReasons(runner domain.Runner, now time.Time) []strin
 	return reasons
 }
 
-// microsandboxUnavailableReasons returns an empty slice when the runner is
-// ready; callers treat empty as available.
+// microsandboxUnavailableReasons returns an empty slice when the runner may
+// run Microsandbox right now; callers treat empty as available. A completed
+// passing report inside the readiness TTL qualifies even while a background
+// round is in flight: a transient checking heartbeat must never fail a queued
+// run or reject a start (the authoritative runner-local recheck before any VM
+// creation protects the launch itself).
 func microsandboxUnavailableReasons(runner domain.Runner, now time.Time) []string {
-	if runner.SupportsMicrosandbox() {
+	if runner.MicrosandboxAdmissionReady(now) {
 		return nil
 	}
 	if runner.Status != domain.RunnerStatusOnline {
@@ -90,4 +94,45 @@ func microsandboxUnavailableMessage(runnerName string, runner domain.Runner, now
 	message += strings.Join(reasons, "；")
 	message += "。系统不会降级为 Docker 或系统轻量隔离，" + fix + "后重试。"
 	return message
+}
+
+// MicrosandboxPlatformUnavailableMessage renders why the platform execution
+// node cannot start a Microsandbox workspace right now, using its own latest
+// readiness report. Empty when the platform is ready.
+func MicrosandboxPlatformUnavailableMessage() string {
+	if microsandboxPlatformAvailable() {
+		return ""
+	}
+	reasons := microsandboxPlatformReasons()
+	fix := "修复"
+	switch runtime.MicrosandboxPlatformState() {
+	case domain.MicrosandboxStateUpgradeRunner, domain.MicrosandboxStateUnknown:
+		fix = "升级或部署执行环境"
+	case domain.MicrosandboxStateUnsupported:
+		fix = "更换为支持 Microsandbox 的 Linux 执行机器"
+	case domain.MicrosandboxStateStale, domain.MicrosandboxStateChecking:
+		fix = "等待下一轮检测或刷新"
+	}
+	message := "无法启动 Microsandbox：平台执行机器 " + strings.Join(reasons, "；")
+	message += "。系统不会降级为 Docker 或系统轻量隔离，" + fix + "后重试。"
+	return message
+}
+
+// microsandboxPlatformReasons explains the platform node's Microsandbox
+// unavailability with the same wording a Runner card would show.
+func microsandboxPlatformReasons() []string {
+	switch runtime.MicrosandboxPlatformState() {
+	case domain.MicrosandboxStateChecking:
+		return []string{"正在检测 Microsandbox 就绪状态，请稍后重试"}
+	case domain.MicrosandboxStateStale:
+		return []string{"Microsandbox 就绪检测结果已过期，请等待下一轮检测或手动刷新"}
+	case domain.MicrosandboxStateNotReady:
+		summary := runtime.MicrosandboxPlatformReport().Summary()
+		if summary == "" {
+			summary = "就绪检测未通过"
+		}
+		return []string{summary, "修复后重试；后台就绪检测通过后即可使用"}
+	default:
+		return []string{"当前不支持 Microsandbox（仅限开启 KVM 的 Linux x86_64/arm64 执行机器）"}
+	}
 }

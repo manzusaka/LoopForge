@@ -53,6 +53,14 @@ type PlatformRunnerStatus struct {
 	// MicrosandboxState is the platform execution node's derived readiness
 	// state, filled by the HTTP layer from its own readiness report.
 	MicrosandboxState string `json:"microsandboxState,omitempty"`
+	// The remaining Microsandbox fields mirror the runnerCardView payload so
+	// the platform machine card renders the same problems count, check list,
+	// refresh hint and checking marker as a Runner card.
+	MicrosandboxReadiness        *MicrosandboxReadiness `json:"microsandboxReadiness,omitempty"`
+	MicrosandboxProblems         int                    `json:"microsandboxProblems"`
+	MicrosandboxChecking         bool                   `json:"microsandboxChecking"`
+	CanRefreshMicrosandbox       bool                   `json:"canRefreshMicrosandbox"`
+	MinMicrosandboxRunnerVersion string                 `json:"minMicrosandboxRunnerVersion,omitempty"`
 }
 
 // RunnerTask states. LEASED sits between QUEUED and RUNNING so a claim that
@@ -413,10 +421,29 @@ func PublicRunners(items []Runner) []Runner {
 }
 
 // SupportsMicrosandbox requires an online Linux runner whose latest readiness
-// report passed every check. Missing reports from old Runners never qualify.
+// report passed every check and is not mid-check. Missing reports from old
+// Runners never qualify.
 func (r Runner) SupportsMicrosandbox() bool {
 	return r.MicrosandboxReadinessState(time.Now()) == MicrosandboxStateReady &&
 		r.OS == "linux" && r.Status == "online"
+}
+
+// MicrosandboxAdmissionReady reports whether admission decisions (queue
+// reachability, sandbox selection, synchronous start gating) may proceed on
+// this machine right now. A completed, passing report inside the readiness
+// TTL qualifies even while a new background round is in flight: a transient
+// "checking" heartbeat must never fail a queued run or reject a start, and
+// the authoritative runner-local recheck before any VM creation protects the
+// actual launch. Machines without a passing report never qualify.
+func (r Runner) MicrosandboxAdmissionReady(now time.Time) bool {
+	if r.OS != "linux" || r.Status != "online" || !versionAtLeast(r.RunnerVersion, RunnerVersionMicrosandbox) {
+		return false
+	}
+	report := r.MicrosandboxReadiness
+	if report == nil || report.CheckedAt.IsZero() || now.Sub(report.CheckedAt) > MicrosandboxReadinessTTL {
+		return false
+	}
+	return report.Ready()
 }
 
 // MicrosandboxCheckKey names the five readiness checks reported by a runner.
@@ -466,15 +493,31 @@ func (r *MicrosandboxReadiness) Check(key string) MicrosandboxCheck {
 	return MicrosandboxCheck{Key: key, Status: MicrosandboxCheckFailed}
 }
 
-// Ready reports whether all five checks passed.
+// microsandboxRequiredChecks lists the five fixed probe keys in report order.
+// A report that misses one, duplicates one, or marks one not passed never
+// reads as ready: partial reports from older daemons must not unlock
+// admission.
+var microsandboxRequiredChecks = []string{
+	MicrosandboxCheckOSArch, MicrosandboxCheckRunnerVersion, MicrosandboxCheckKVM,
+	MicrosandboxCheckRuntime, MicrosandboxCheckDocker,
+}
+
+// Ready reports whether all five checks are present exactly once and passed.
 func (r *MicrosandboxReadiness) Ready() bool {
-	if r == nil || len(r.Checks) == 0 {
+	if r == nil || len(r.Checks) < len(microsandboxRequiredChecks) {
 		return false
 	}
-	for _, check := range r.Checks {
-		if check.Status != MicrosandboxCheckPassed {
+	for _, key := range microsandboxRequiredChecks {
+		if r.Check(key).Status != MicrosandboxCheckPassed {
 			return false
 		}
+	}
+	seen := map[string]bool{}
+	for _, check := range r.Checks {
+		if seen[check.Key] {
+			return false
+		}
+		seen[check.Key] = true
 	}
 	return true
 }
@@ -560,7 +603,10 @@ const MicrosandboxReadinessTTL = 30 * time.Minute
 // MicrosandboxReadinessState derives the visible readiness state with a fixed
 // precedence: version gate, missing report, unsupported OS, checking, stale,
 // ready, not_ready. It deliberately ignores Status so the readiness badge and
-// the online badge stay independent.
+// the online badge stay independent. An os_arch check that merely timed out
+// reads as not_ready (with the timeout in the summary), not as unsupported:
+// only an explicit architecture/OS failure means the machine cannot ever run
+// Microsandbox.
 func (r Runner) MicrosandboxReadinessState(now time.Time) MicrosandboxState {
 	if !versionAtLeast(r.RunnerVersion, RunnerVersionMicrosandbox) {
 		return MicrosandboxStateUpgradeRunner
@@ -568,8 +614,19 @@ func (r Runner) MicrosandboxReadinessState(now time.Time) MicrosandboxState {
 	if r.MicrosandboxReadiness == nil {
 		return MicrosandboxStateUnknown
 	}
-	if r.MicrosandboxReadiness.Check(MicrosandboxCheckOSArch).Status != MicrosandboxCheckPassed {
+	switch r.MicrosandboxReadiness.Check(MicrosandboxCheckOSArch).Status {
+	case MicrosandboxCheckFailed:
 		return MicrosandboxStateUnsupported
+	case MicrosandboxCheckPassed:
+		// Fall through to the remaining states.
+	default:
+		if r.MicrosandboxChecking {
+			return MicrosandboxStateChecking
+		}
+		if r.MicrosandboxReadiness.CheckedAt.IsZero() || now.Sub(r.MicrosandboxReadiness.CheckedAt) > MicrosandboxReadinessTTL {
+			return MicrosandboxStateStale
+		}
+		return MicrosandboxStateNotReady
 	}
 	if r.MicrosandboxChecking {
 		return MicrosandboxStateChecking

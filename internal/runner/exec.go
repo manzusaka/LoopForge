@@ -342,7 +342,16 @@ func sandboxLaunchRecoveryState(err error) string {
 	return ""
 }
 
+// runnerErrorRecoveryState classifies any task error for the engine. Typed
+// sandbox launch failures are checked first: the Microsandbox driver starts
+// the VM lazily on the first Exec, so a physical resource exhaustion or a
+// pre-launch recheck rejection surfaces as a sandbox.Exec error here, not at
+// the sandbox-open call sites. Losing that state would make the engine treat
+// a terminal resource shortage as an ordinary node failure and retry it.
 func runnerErrorRecoveryState(err error) string {
+	if state := sandboxLaunchRecoveryState(err); state != "" {
+		return state
+	}
 	if errors.Is(err, flowruntime.ErrMaxTurns) {
 		return domain.RunRecoveryRetryDecision
 	}

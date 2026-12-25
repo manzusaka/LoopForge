@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -62,19 +64,21 @@ func TestReadinessRoundBudgetKeepsFinishedChecks(t *testing.T) {
 		<-ctx.Done() // Simulates a hung Docker daemon until the round cancels it.
 		return domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckPassed}
 	}
+	// Ignores cancellation and outlives the budget like a stuck CLI child
+	// whose orphaned grandchildren keep the output pipes open.
 	loop.probes[domain.MicrosandboxCheckKVM] = func(ctx context.Context) domain.MicrosandboxCheck {
-		<-ctx.Done() // Ignores cancellation like a stuck CLI child would.
+		time.Sleep(800 * time.Millisecond)
 		return domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckPassed}
 	}
 	oldBudget := microsandboxProbeBudget
-	microsandboxProbeBudget = 300 * time.Millisecond
+	microsandboxProbeBudget = 100 * time.Millisecond
 	t.Cleanup(func() { microsandboxProbeBudget = oldBudget })
 
 	started := time.Now()
 	report := loop.executeRound(context.Background())
 	elapsed := time.Since(started)
-	if elapsed > 5*time.Second {
-		t.Fatalf("round took %v; the 15s budget must bound hung probes", elapsed)
+	if elapsed > microsandboxProbeBudget+250*time.Millisecond {
+		t.Fatalf("round took %v with a %v budget; a probe that ignores its ctx must never stretch the round", elapsed, microsandboxProbeBudget)
 	}
 	if report.Ready() {
 		t.Fatal("a round with unfinished probes must never be ready")
@@ -92,6 +96,38 @@ func TestReadinessRoundBudgetKeepsFinishedChecks(t *testing.T) {
 	if byKey[domain.MicrosandboxCheckKVM].Status != domain.MicrosandboxCheckTimeout {
 		t.Fatalf("probe ignoring ctx must still be recorded as timeout, got %s", byKey[domain.MicrosandboxCheckKVM].Status)
 	}
+	for _, key := range []string{domain.MicrosandboxCheckDocker, domain.MicrosandboxCheckKVM} {
+		if !strings.Contains(byKey[key].Reason, "检测超时") || byKey[key].Fix == "" {
+			t.Fatalf("timed-out %s must carry the 检测超时 reason and a fix hint: %+v", key, byKey[key])
+		}
+	}
+}
+
+// A CLI probe killed by its own 5s sub-timeout reads as 检测超时, never as a
+// plain execution failure.
+func TestProbeSubTimeoutReadsAsTimeout(t *testing.T) {
+	bin := t.TempDir()
+	script := filepath.Join(bin, "docker")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	loop := newTestReadinessLoop()
+	loop.probes[domain.MicrosandboxCheckDocker] = func(ctx context.Context) domain.MicrosandboxCheck {
+		sub, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		return probeDockerCheck(sub)
+	}
+	report := loop.executeRound(context.Background())
+	for _, check := range report.Checks {
+		if check.Key == domain.MicrosandboxCheckDocker {
+			if check.Status != domain.MicrosandboxCheckTimeout || !strings.Contains(check.Reason, "检测超时") {
+				t.Fatalf("killed docker probe = %+v, want timeout with 检测超时", check)
+			}
+			return
+		}
+	}
+	t.Fatal("docker check missing from report")
 }
 
 func TestReadinessUnsupportedOSMarksOtherChecksNotApplicable(t *testing.T) {
@@ -224,11 +260,39 @@ func TestMsbResourceExhaustionClassification(t *testing.T) {
 	if typed.Detail == "" {
 		t.Fatal("detail must carry the msb failure line")
 	}
+	if typed.Error() == "" || !strings.Contains(typed.Error(), "请求 2048 MiB") {
+		t.Fatalf("the error must carry the request/available gap: %q", typed.Error())
+	}
 	if classifyMsbResourceExhaustion([]byte("image not found: some-image"), 2048) != nil {
 		t.Fatal("ordinary failures must stay ordinary errors")
 	}
 	if classifyMsbResourceExhaustion([]byte("KVM is not available on this host"), 2048) == nil {
 		t.Fatal("KVM capacity failures must classify as resources exhausted")
+	}
+	// A permissions problem naming /dev/kvm is configuration, not a host
+	// capacity ceiling: it must keep the retry policy available.
+	if classifyMsbResourceExhaustion([]byte("open /dev/kvm: permission denied"), 0) != nil {
+		t.Fatal("a /dev/kvm permission error must not classify as resources exhausted")
+	}
+	disk := classifyMsbResourceExhaustion([]byte("error: io error: no space left on device"), 0)
+	if disk == nil || !strings.Contains(disk.Error(), "磁盘空间不足") || strings.Contains(disk.Error(), "物理资源不足") {
+		t.Fatalf("disk-full must be its own maintenance error, got %v", disk)
+	}
+	// A default-size profile has no explicit request: the message must still
+	// report the measured host headroom instead of hiding it.
+	defaultSized := classifyMsbResourceExhaustion([]byte("failed to reserve memory for the sandbox"), 0)
+	if defaultSized == nil {
+		t.Fatal("a default-profile memory failure must still classify")
+	}
+	var defaultTyped ErrSandboxResourcesExhausted
+	if !errorsAs(defaultSized, &defaultTyped) {
+		t.Fatalf("wrong error type %T", defaultSized)
+	}
+	if !strings.Contains(defaultTyped.Error(), "宿主机可用") {
+		t.Fatalf("default-profile failures must report the host headroom: %q", defaultTyped.Error())
+	}
+	if defaultTyped.RequestedMiB != 0 {
+		t.Fatalf("requested=%d, want 0 for the default profile", defaultTyped.RequestedMiB)
 	}
 }
 

@@ -15,6 +15,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// runnerMicrosandboxRefreshRPCTimeout bounds one manual-refresh RPC. Tests
+// shrink it so a hung runner control channel can be simulated quickly.
+var runnerMicrosandboxRefreshRPCTimeout = 20 * time.Second
+
 // runnerCardView wraps a runner project view with the server-derived
 // Microsandbox readiness fields the machine card renders. State derivation
 // lives on domain.Runner so admission and display share one implementation.
@@ -102,24 +106,29 @@ func (h *runnersHandlers) runnerMicrosandboxRefresh(c *gin.Context) {
 		}
 		return
 	}
-	rpcCtx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	rpcCtx, cancel := context.WithTimeout(c.Request.Context(), runnerMicrosandboxRefreshRPCTimeout)
 	defer cancel()
 	response, err := h.runnerControls.requestWorkspace(rpcCtx, id, domain.RunnerWorkspaceRequest{
 		Operation: domain.RunnerWorkspaceOperationReadiness,
 	})
 	if err != nil {
-		if clearErr := h.repo.SaveMicrosandboxReadiness(id, nil, false); errors.Is(clearErr, repo.ErrRunnerNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "执行机器不存在"})
-			return
-		}
 		if rpcCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			// The round may still finish on the runner; the next heartbeat
-			// settles the checking marker and the card polls until it does.
+			// The RPC timed out but the runner-side round may still be
+			// running. Keep the checking marker set so the response, the
+			// database and the card all agree: the next heartbeat settles it.
+			if markErr := h.repo.SaveMicrosandboxReadiness(id, nil, true); errors.Is(markErr, repo.ErrRunnerNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "执行机器不存在"})
+				return
+			}
 			current, _ := h.repo.Runner(id)
 			c.JSON(http.StatusAccepted, gin.H{
 				"checking": true, "state": string(domain.MicrosandboxStateChecking),
 				"report": current.MicrosandboxReadiness,
 			})
+			return
+		}
+		if clearErr := h.repo.SaveMicrosandboxReadiness(id, nil, false); errors.Is(clearErr, repo.ErrRunnerNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "执行机器不存在"})
 			return
 		}
 		c.JSON(http.StatusConflict, gin.H{

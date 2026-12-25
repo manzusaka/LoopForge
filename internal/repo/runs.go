@@ -450,9 +450,12 @@ func (r *RunsRepo) RunView(id string) (domain.Run, bool) {
 				return domain.Run{}, false
 			}
 		}
-		if run.Status == "failed" {
-			// Admission-time failures (elastic or pinned queue) explain the
-			// terminal state; only admission failures write run.failed.
+		if run.Status == "failed" && (run.ExecutionContext.ExecutionMode == "" ||
+			run.ExecutionContext.ExecutionPinned || run.ExecutionContext.WorkflowRunnerPinned) {
+			// Only admission failures write run.failed: an unbound elastic run
+			// or a pinned queued run whose machine went unreachable. An
+			// already-bound run never re-queues, so its stale admission
+			// failure must not masquerade as this run's terminal reason.
 			if err := r.loadRunViewEvent(&run, domain.RunEventFailed, "seq DESC"); err != nil {
 				return domain.Run{}, false
 			}

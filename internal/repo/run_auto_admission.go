@@ -2,6 +2,7 @@ package repo
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -249,12 +250,17 @@ func (r *RunsRepo) failUnreachablePinnedRuns(eval *AutoAssignEvaluator) error {
 
 // RequeueAutoRunAfterLaunchFailure re-queues an auto-assigned run whose
 // machine failed the pre-launch readiness recheck before any VM started.
-// The run keeps its FIFO position (queue_entered_at is preserved), the failed
-// machine is recorded in ExcludedRunnerIDs until a fresh passing report
-// arrives, and an execution.unbound event explains the reassignment.
+// nodeID and attempt identify the single in-flight node the engine had just
+// dispatched (executeNode already wrote it as running with attempt ≥ 1); it
+// is reset to its pre-dispatch state inside the same transaction, so the
+// guard matches the real execution state instead of an idealised
+// "everything still pending" snapshot. The run keeps its FIFO position
+// (queue_entered_at is preserved), the failed machine is recorded in
+// ExcludedRunnerIDs until a fresh passing report arrives, and an
+// execution.unbound event explains the reassignment.
 // It returns false when the run does not qualify for the rebind and must fail
 // on its node instead.
-func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, reason string, now time.Time) (bool, error) {
+func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID string, attempt int, reason string, now time.Time) (bool, error) {
 	bucket := runnerBucketPrefix + runnerID
 	var requeued bool
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
@@ -272,12 +278,7 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, reason stri
 			ec.ExecutionRunnerID != runnerID || ec.WorkflowRunnerPinned || run.IsWorkspace() {
 			return nil
 		}
-		var attempted int64
-		if err := tx.Model(&runNodeRow{}).Where("run_id = ? AND (status <> ? OR attempt > 0)", runID, "pending").
-			Count(&attempted).Error; err != nil {
-			return err
-		}
-		if attempted > 0 {
+		if !requeueResetDispatchedNode(tx, runID, nodeID, attempt) {
 			return nil
 		}
 		if !slices.Contains(ec.ExcludedRunnerIDs, runnerID) {
@@ -309,9 +310,13 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, reason stri
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
+		// Read the machine display name inside the transaction: querying the
+		// runners repo here would use the outer handle and deadlock on the
+		// single-connection SQLite test pool while escaping the tx snapshot.
 		machine := runnerID
-		if runner, found := r.runners.runnerRow(runnerID); found && runner.Name != "" {
-			machine = runner.Name
+		var nameRow runnerRow
+		if err := tx.Select("id, name").Where("id = ?", runnerID).Take(&nameRow).Error; err == nil && nameRow.Name != "" {
+			machine = nameRow.Name
 		}
 		message := fmt.Sprintf("执行机器 %s Microsandbox 启动前复检未通过：%s，重新分配兼容机器", machine, reason)
 		if err := appendAdmissionRunEventWithCode(tx, runID, domain.RunEventExecutionUnbound, message,
@@ -322,6 +327,45 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, reason stri
 		return nil
 	}, r.admissionTxOptions()...)
 	return requeued, err
+}
+
+// requeueResetDispatchedNode rolls the one node the engine had just
+// dispatched (status running, the given attempt, no recorded output or error)
+// back to its pre-dispatch pending state, undoing executeNode's attempt
+// increment. It reports false — leaving the node untouched — when the node
+// is not in that exact pristine in-flight state, e.g. because a parallel
+// sibling already produced work: the run then fails on its node instead of
+// silently losing state.
+func requeueResetDispatchedNode(tx *gorm.DB, runID, nodeID string, attempt int) bool {
+	if nodeID == "" || attempt <= 0 {
+		return false
+	}
+	var nodeRow runNodeRow
+	if err := tx.Where("run_id = ? AND node_id = ?", runID, nodeID).Take(&nodeRow).Error; err != nil {
+		return false
+	}
+	if nodeRow.Status != "running" || nodeRow.Attempt != attempt {
+		return false
+	}
+	var node domain.NodeRun
+	if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
+		return false
+	}
+	if strings.TrimSpace(node.Output) != "" || strings.TrimSpace(node.Error) != "" {
+		return false
+	}
+	node.Status = "pending"
+	node.Attempt = attempt - 1
+	node.StartedAt = time.Time{}
+	node.Activity = ""
+	node.GateResult = nil
+	node.RouteDecision = nil
+	if err := upsert(tx, "run_nodes", map[string]any{
+		"run_id": runID, "node_id": nodeID, "status": node.Status, "attempt": node.Attempt, "payload": mustJSON(node),
+	}); err != nil {
+		return false
+	}
+	return true
 }
 
 const autoQueuePageSize = 20

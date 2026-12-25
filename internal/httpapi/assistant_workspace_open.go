@@ -72,7 +72,7 @@ func (h *agentToolGateway) workspaceOpenDescriptorFor(s *AgentToolSession) agent
 	return d
 }
 
-var assistantMicrosandboxPlatformAvailable = runtime.MicrosandboxAvailable
+var assistantMicrosandboxPlatformAvailable = runtime.MicrosandboxPlatformReady
 
 // conversationSandboxKind folds a sandbox driver into the kinds a user can
 // prefer for conversation workspaces.
@@ -99,7 +99,7 @@ func (h *agentToolGateway) conversationSandboxChoices(s *AgentToolSession) ([]do
 	if s.ExecutionRunnerID != "" {
 		runner, _ := h.repo.Runner(s.ExecutionRunnerID)
 		nativeAvailable = runner.SupportsNativeSandbox
-		microsandboxAvailable = runner.SupportsMicrosandbox
+		microsandboxAvailable = func() bool { return runner.MicrosandboxAdmissionReady(time.Now()) }
 	}
 	choices = slices.DeleteFunc(choices, func(profile domain.SandboxProfile) bool {
 		switch conversationSandboxKind(profile) {
@@ -627,7 +627,11 @@ func (h *agentToolGateway) startConversationWorkspace(s *AgentToolSession, conv 
 	if conversationSandboxKind(sandbox) == domain.SandboxDriverMicrosandbox {
 		if target.RunnerID == "" {
 			if !h.engine.LocalExecutionEnabled() || !assistantMicrosandboxPlatformAvailable() {
-				return domain.Run{}, microsandboxWorkspaceError("平台执行机器", "平台当前不支持 Microsandbox（仅限开启 KVM 的 Linux 执行机器），请等待检测通过或更换环境")
+				// The wording follows the platform node's concrete readiness
+				// state (checking, stale, failing checks) instead of a generic
+				// "not supported" sentence.
+				return domain.Run{}, apperr.Newf(apperr.Conflict, "%s", engine.MicrosandboxPlatformUnavailableMessage()).
+					With("code", "microsandbox_unavailable").With("machine", "平台执行机器")
 			}
 		} else if runner, ok := h.repo.Runner(target.RunnerID); !ok {
 			return domain.Run{}, microsandboxWorkspaceError("未知执行机器", "绑定的执行机器不存在，请重新选择执行机器")

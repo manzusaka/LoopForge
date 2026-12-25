@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	goruntime "runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +32,9 @@ var microsandboxRunnerVersion = domain.RunnerVersionMicrosandbox
 
 // microsandboxProbeBudget bounds one full readiness round: a hanging probe
 // (e.g. a stuck Docker daemon) is cancelled and recorded as timeout while
-// already-finished checks stay in the report.
+// already-finished checks stay in the report. The budget is the SPEC-fixed
+// 15 seconds; tests override the package variable directly — no environment
+// override exists so production deployments cannot silently weaken it.
 var microsandboxProbeBudget = 15 * time.Second
 
 // microsandboxRoundMinInterval / microsandboxRoundMaxJitter schedule the
@@ -43,14 +44,6 @@ const (
 	microsandboxRoundMinInterval = 150 * time.Second
 	microsandboxRoundMaxJitter   = 30 * time.Second
 )
-
-func init() {
-	if raw := strings.TrimSpace(os.Getenv("AGENTFLOW_MICROSANDBOX_PROBE_BUDGET")); raw != "" {
-		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
-			microsandboxProbeBudget = time.Duration(seconds * float64(time.Second))
-		}
-	}
-}
 
 // probeMicrosandboxAvailability is the pre-FR-002 conservative one-shot probe.
 // Production admission now consumes structured readiness rounds instead; the
@@ -94,6 +87,15 @@ func MicrosandboxAvailable() bool {
 // admission decisions on the control plane read its report.
 func MicrosandboxPlatformReady() bool {
 	return defaultReadinessLoop.latestReady()
+}
+
+// MicrosandboxPlatformReport returns the platform's latest finished readiness
+// report (nil before the first round). Callers that render the platform
+// machine card or explain a rejection read the concrete checks from it.
+func MicrosandboxPlatformReport() *domain.MicrosandboxReadiness {
+	defaultReadinessLoop.mu.Lock()
+	defer defaultReadinessLoop.mu.Unlock()
+	return defaultReadinessLoop.last
 }
 
 // MicrosandboxPlatformState derives the platform execution node's readiness
@@ -283,32 +285,50 @@ func (l *microsandboxReadinessLoop) executeRound(ctx context.Context) *domain.Mi
 	sort.Strings(keys)
 
 	// Wall-clock deadline: the report timestamps use the (injectable) clock,
-	// but probe liveness must follow real time.
+	// but probe liveness must follow real time. The round returns at the
+	// deadline no matter what the probes do: each probe writes into a
+	// buffered channel and the select loop below stops consuming at the
+	// budget deadline, so a probe that ignores its ctx can never stretch the
+	// round beyond the budget.
 	deadline := time.Now().Add(microsandboxProbeBudget)
 	osArch := l.probes[domain.MicrosandboxCheckOSArch](budget)
 	results := map[string]domain.MicrosandboxCheck{domain.MicrosandboxCheckOSArch: osArch}
 	if osArch.Status == domain.MicrosandboxCheckPassed {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
+		type probeResult struct {
+			key   string
+			check domain.MicrosandboxCheck
+		}
+		pending := make([]string, 0, len(keys))
 		for _, key := range keys {
-			if key == domain.MicrosandboxCheckOSArch {
-				continue
+			if key != domain.MicrosandboxCheckOSArch {
+				pending = append(pending, key)
 			}
-			wg.Add(1)
+		}
+		probes := make(chan probeResult, len(pending))
+		for _, key := range pending {
 			go func(key string) {
-				defer wg.Done()
-				check := l.probes[key](budget)
-				// A probe returning after its budget expired lost its slot:
-				// record timeout instead of a late, possibly stale result.
-				if time.Now().After(deadline) && check.Status != domain.MicrosandboxCheckNotApplicable {
-					check = domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckTimeout, Reason: "检测超时"}
-				}
-				mu.Lock()
-				results[key] = check
-				mu.Unlock()
+				probes <- probeResult{key: key, check: l.probes[key](budget)}
 			}(key)
 		}
-		wg.Wait()
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+	collect:
+		for range pending {
+			select {
+			case result := <-probes:
+				results[result.key] = result.check
+			case <-timer.C:
+				// The budget expired: every check that has not reported yet
+				// is recorded as timeout. Late probe results stay unread in
+				// the buffered channel and are garbage collected with it.
+				for _, missing := range pending {
+					if _, done := results[missing]; !done {
+						results[missing] = msbCheckTimedOut()
+					}
+				}
+				break collect
+			}
+		}
 	} else {
 		for _, key := range keys {
 			if key == domain.MicrosandboxCheckOSArch {
@@ -324,10 +344,7 @@ func (l *microsandboxReadinessLoop) executeRound(ctx context.Context) *domain.Mi
 	// timeout: it never blocks the round forever and never reads as passed.
 	for _, key := range keys {
 		if _, done := results[key]; !done {
-			results[key] = domain.MicrosandboxCheck{
-				Key: key, Status: domain.MicrosandboxCheckTimeout,
-				Reason: "检测超时", Fix: "检查执行机负载后等待下一轮检测，或重启对应的守护进程",
-			}
+			results[key] = msbCheckTimedOut()
 		}
 	}
 	finishedAt := l.now()
@@ -396,6 +413,26 @@ func probeKVMCheck(ctx context.Context) domain.MicrosandboxCheck {
 	return domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckPassed}
 }
 
+// msbCheckTimedOut renders the budget/sub-timeout verdict shared by the round
+// loop and the CLI probes: a timed-out check never reads as passed and always
+// carries the actionable fix hint.
+func msbCheckTimedOut() domain.MicrosandboxCheck {
+	return domain.MicrosandboxCheck{
+		Status: domain.MicrosandboxCheckTimeout,
+		Reason: "检测超时",
+		Fix:    "检查执行机负载后等待下一轮检测，或重启对应的守护进程",
+	}
+}
+
+// msbCommandOutput runs one probe command. The context deadline is the probe
+// sub-timeout; WaitDelay bounds the drain of pipes a killed child may leave
+// open so CombinedOutput always returns shortly after the kill.
+func msbCommandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
+	return cmd.CombinedOutput()
+}
+
 // probeRuntimeCheck goes beyond `msb --version`: a passing version banner does
 // not prove the runtime is usable (e.g. an unprotected storage root), so a
 // read-only image listing verifies the catalog works.
@@ -410,15 +447,21 @@ func probeRuntimeCheck(ctx context.Context) domain.MicrosandboxCheck {
 	}
 	versionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(versionCtx, binary, "--version").CombinedOutput()
+	output, err := msbCommandOutput(versionCtx, binary, "--version")
 	if err != nil {
+		if versionCtx.Err() != nil {
+			return msbProbeTimeout("msb --version")
+		}
 		return msbRuntimeFailure("msb --version 执行失败："+err.Error(), output)
 	}
 	version := strings.TrimSpace(string(output))
 	listCtx, cancelList := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelList()
-	listOutput, err := exec.CommandContext(listCtx, binary, "image", "list").CombinedOutput()
+	listOutput, err := msbCommandOutput(listCtx, binary, "image", "list")
 	if err != nil {
+		if listCtx.Err() != nil {
+			return msbProbeTimeout("msb image list")
+		}
 		check := msbRuntimeFailure("msb image list 执行失败："+err.Error(), listOutput)
 		if !strings.Contains(check.Reason, "msb doctor") {
 			check.Fix = strings.TrimSpace(check.Fix + "；运行 msb doctor 核对存储目录权限")
@@ -426,6 +469,14 @@ func probeRuntimeCheck(ctx context.Context) domain.MicrosandboxCheck {
 		return check
 	}
 	return domain.MicrosandboxCheck{Status: domain.MicrosandboxCheckPassed, Version: version}
+}
+
+// msbProbeTimeout classifies a probe killed by its own sub-timeout as
+// timeout (检测超时), never as a plain execution failure.
+func msbProbeTimeout(command string) domain.MicrosandboxCheck {
+	check := msbCheckTimedOut()
+	check.Reason = command + " 检测超时"
+	return check
 }
 
 func msbRuntimeFailure(reason string, output []byte) domain.MicrosandboxCheck {
@@ -455,8 +506,11 @@ func firstLine(value string) string {
 func probeDockerCheck(ctx context.Context) domain.MicrosandboxCheck {
 	versionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(versionCtx, "docker", "version", "--format", "{{.Server.Version}}").CombinedOutput()
+	output, err := msbCommandOutput(versionCtx, "docker", "version", "--format", "{{.Server.Version}}")
 	if err != nil {
+		if versionCtx.Err() != nil {
+			return msbProbeTimeout("docker version")
+		}
 		return domain.MicrosandboxCheck{
 			Status: domain.MicrosandboxCheckFailed,
 			Reason: "Docker 构建环境不可用：" + err.Error(),

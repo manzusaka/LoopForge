@@ -831,7 +831,7 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 	started = true
 	go func() {
 		var runErr error
-		defer func() { finish(runErr, errors.Is(runErr, errProcessNotStarted)) }()
+		defer func() { finish(runErr, errors.Is(runErr, ErrProcessNotStarted)) }()
 		watchDone := make(chan struct{})
 		defer close(watchDone)
 		go func() {

@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -26,6 +28,8 @@ const (
 	msbSandboxPrefix     = "agentflow-msb-"
 	msbManagedLabel      = "agentflow.managed=true"
 	msbSandboxLabel      = "agentflow.sandbox="
+	msbManagedLabelKey   = "agentflow.managed"
+	msbSandboxLabelKey   = "agentflow.sandbox"
 	msbSecretsMount      = "/run/loopforge-secrets"
 	msbCreateTimeout     = 120 * time.Second
 	msbImageLoadTimeout  = 10 * time.Minute
@@ -40,13 +44,20 @@ var msbBinary = sync.OnceValues(func() (string, error) { return exec.LookPath("m
 // mean the host cannot start another VM right now. Unmatched failures stay
 // ordinary errors so the node retry policy remains available to them.
 // High-confidence phrases only: a bare "kvm" or "memory" would misclassify
-// ordinary failures (e.g. a permissions error naming /dev/kvm) as terminal
-// resource exhaustion and wrongly suppress node retries.
+// ordinary failures as terminal resource exhaustion and wrongly suppress node
+// retries. Deliberately excluded: "/dev/kvm" permission or missing-device
+// errors (configuration, fixable without host resources) and disk-full
+// "no space left" (an ops problem, not a memory/KVM capacity ceiling).
 var resourceExhaustedPatterns = []string{
-	"cannot allocate", "out of memory", "enomem", "no space left",
+	"cannot allocate", "out of memory", "enomem",
 	"failed to reserve", "insufficient memory", "not enough memory",
-	"/dev/kvm",
+	"kvm is not available", "out of kvm", "kvm slots",
 }
+
+// diskFullPatterns classify storage exhaustion separately: the host disk is
+// full, which is a maintenance problem — the wording must not pretend memory
+// ran out.
+const diskFullPattern = "no space left"
 
 // ErrSandboxResourcesExhausted reports a physical host resource shortage (free
 // memory or KVM capacity) during the actual VM launch. Runners map it to
@@ -59,8 +70,14 @@ type ErrSandboxResourcesExhausted struct {
 
 func (e ErrSandboxResourcesExhausted) Error() string {
 	message := "执行机器物理资源不足，无法启动 Microsandbox 虚拟机"
-	if e.RequestedMiB > 0 {
+	switch {
+	case e.RequestedMiB > 0:
 		message += fmt.Sprintf("（请求 %d MiB，宿主机可用 %d MiB）", e.RequestedMiB, e.AvailableMiB)
+	case e.AvailableMiB > 0:
+		// The profile left CPU/memory empty and uses the machine's default
+		// size: the exact request is unknown, so report the headroom alone
+		// instead of hiding it.
+		message += fmt.Sprintf("（宿主机可用 %d MiB）", e.AvailableMiB)
 	}
 	if e.Detail != "" {
 		message += "：" + e.Detail
@@ -77,8 +94,16 @@ type msbSandbox struct {
 	limits              dockerSandboxLimits
 	mu                  sync.Mutex
 	started             bool
-	builtImage          string
-	ports               map[int]int
+	// created records that this process ran `msb create` at least once, so
+	// Close removes even a half-started instance whose flag never reached
+	// started.
+	created bool
+	// superviseGuest caches whether the VM can run the python3 subreaper
+	// supervisor used for OwnProcessGroup commands.
+	superviseKnown bool
+	superviseGuest bool
+	builtImage     string
+	ports          map[int]int
 	// msbBin lets PATH-shim tests pin a fake msb binary.
 	msbBin string
 }
@@ -175,10 +200,10 @@ func reserveLoopbackPort() (int, error) {
 
 func (s *msbSandbox) Close(ctx context.Context) error {
 	s.mu.Lock()
-	wasStarted := s.started
-	s.started = false
+	wasStarted, wasCreated := s.started, s.created
+	s.started, s.created = false, false
 	s.mu.Unlock()
-	if !wasStarted {
+	if !wasStarted && !wasCreated {
 		return nil
 	}
 	binary, err := s.binary()
@@ -186,18 +211,21 @@ func (s *msbSandbox) Close(ctx context.Context) error {
 		return err
 	}
 	// Only ever touch this instance by name: never `msb list` + batch remove,
-	// so sandboxes not created by the platform are never cleaned up.
+	// so sandboxes not created by the platform are never cleaned up. stop and
+	// rm run independently — a failed stop must not skip the removal of a
+	// possibly half-stopped instance.
 	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	var errs []error
 	if output, err := exec.CommandContext(stopCtx, binary, "stop", s.name).CombinedOutput(); err != nil && !msbObjectGone(output) {
-		return fmt.Errorf("msb stop %s: %w: %s", s.name, err, strings.TrimSpace(string(output)))
+		errs = append(errs, fmt.Errorf("msb stop %s: %w: %s", s.name, err, strings.TrimSpace(string(output))))
 	}
 	rmCtx, cancelRm := context.WithTimeout(ctx, 30*time.Second)
 	defer cancelRm()
 	if output, err := exec.CommandContext(rmCtx, binary, "rm", s.name).CombinedOutput(); err != nil && !msbObjectGone(output) {
-		return fmt.Errorf("msb rm %s: %w: %s", s.name, err, strings.TrimSpace(string(output)))
+		errs = append(errs, fmt.Errorf("msb rm %s: %w: %s", s.name, err, strings.TrimSpace(string(output))))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func msbObjectGone(output []byte) bool {
@@ -221,12 +249,19 @@ func (s *msbSandbox) ensureStarted(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// A previous worker on this machine may have left the instance behind;
-	// reuse it instead of failing on a duplicate name.
-	if s.msbExists(ctx, binary) {
-		s.started = true
-		s.builtImage = image
-		return nil
+	// A previous worker on this machine may have left the instance behind.
+	// Only instances carrying this platform's managed labels may be touched;
+	// a same-name instance without them is foreign and the launch fails
+	// instead of silently taking it over. Managed leftovers (including
+	// stopped ones) are removed so the create below runs with fresh,
+	// identical configuration.
+	switch existing, err := s.msbExistingInstance(ctx, binary); {
+	case err != nil:
+		return err
+	case existing:
+		if err := s.removeManagedInstance(ctx, binary); err != nil {
+			return err
+		}
 	}
 	args := []string{"create", "-q", "--name", s.name, "--label", msbManagedLabel, "--label", msbSandboxLabel + safeID(s.id),
 		"--security", "restricted", "--deployment-profile", "multi-tenant",
@@ -253,6 +288,9 @@ func (s *msbSandbox) ensureStarted(ctx context.Context) error {
 		args = append(args, "-e", environment)
 	}
 	args = append(args, image)
+	// Mark the create attempt before it runs: a partially successful create
+	// (error after the VM exists) must still be cleaned up by Close.
+	s.created = true
 	createCtx, cancel := context.WithTimeout(ctx, msbCreateTimeout)
 	defer cancel()
 	output, err := exec.CommandContext(createCtx, binary, args...).CombinedOutput()
@@ -265,6 +303,77 @@ func (s *msbSandbox) ensureStarted(ctx context.Context) error {
 	s.started = true
 	s.builtImage = image
 	return nil
+}
+
+// msbExistingInstance reports whether an instance with this sandbox's name
+// already exists and whether the platform manages it. The inspect JSON is
+// searched recursively for the managed and sandbox labels (schema-tolerant):
+// an instance that does not carry both of this platform's labels is foreign
+// and must never be taken over, stopped or removed.
+func (s *msbSandbox) msbExistingInstance(ctx context.Context, binary string) (bool, error) {
+	output, err := exec.CommandContext(ctx, binary, "inspect", s.name, "--format", "json").CombinedOutput()
+	if err != nil || msbObjectGone(output) {
+		return false, nil
+	}
+	var generic map[string]any
+	if json.Unmarshal(output, &generic) != nil {
+		// Unparseable output: the instance may be foreign, so never reuse it.
+		return false, fmt.Errorf("msb inspect %s 返回了无法解析的结果，存在同名实例但不属于本平台；请人工核对后处理", s.name)
+	}
+	labels := msbInspectLabels(generic)
+	managed := false
+	switch value := labels[msbManagedLabelKey].(type) {
+	case string:
+		managed = value == "true" || value == "1"
+	case bool:
+		managed = value
+	}
+	if sandbox, ok := labels[msbSandboxLabelKey].(string); !managed || !ok || sandbox != safeID(s.id) {
+		return false, fmt.Errorf("已存在同名实例 %s 但缺少平台受管标签，已拒绝接管；请人工核对后处理", s.name)
+	}
+	return true, nil
+}
+
+// msbInspectLabels walks inspect output and collects every agentflow.* label
+// it finds, wherever the msb version puts them.
+func msbInspectLabels(value any) map[string]any {
+	labels := map[string]any{}
+	var walk func(node any)
+	walk = func(node any) {
+		switch typed := node.(type) {
+		case map[string]any:
+			for key, item := range typed {
+				if key == msbManagedLabelKey || key == msbSandboxLabelKey {
+					labels[key] = item
+					continue
+				}
+				walk(item)
+			}
+		case []any:
+			for _, item := range typed {
+				walk(item)
+			}
+		}
+	}
+	walk(value)
+	return labels
+}
+
+// removeManagedInstance best-effort stops and removes a leftover instance the
+// platform created earlier under the same name.
+func (s *msbSandbox) removeManagedInstance(ctx context.Context, binary string) error {
+	var errs []error
+	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if output, err := exec.CommandContext(stopCtx, binary, "stop", s.name).CombinedOutput(); err != nil && !msbObjectGone(output) {
+		errs = append(errs, fmt.Errorf("msb stop %s: %w: %s", s.name, err, strings.TrimSpace(string(output))))
+	}
+	rmCtx, cancelRm := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelRm()
+	if output, err := exec.CommandContext(rmCtx, binary, "rm", s.name).CombinedOutput(); err != nil && !msbObjectGone(output) {
+		errs = append(errs, fmt.Errorf("msb rm %s: %w: %s", s.name, err, strings.TrimSpace(string(output))))
+	}
+	return errors.Join(errs...)
 }
 
 func msbCPUs(hostLimitMillicores, profileMillicores int64) int64 {
@@ -281,11 +390,6 @@ func msbCPUs(hostLimitMillicores, profileMillicores int64) int64 {
 
 func msbMemoryMiB(hostLimitMiB, profileMiB int64) int64 {
 	return lowerDockerLimit(hostLimitMiB, profileMiB)
-}
-
-func (s *msbSandbox) msbExists(ctx context.Context, binary string) bool {
-	output, err := exec.CommandContext(ctx, binary, "inspect", s.name, "--format", "json").CombinedOutput()
-	return err == nil && !msbObjectGone(output)
 }
 
 // ensureMicrosandboxImage reuses a preloaded msb image tag when it exists
@@ -309,7 +413,9 @@ func (s *msbSandbox) ensureImage(ctx context.Context, binary string) (string, er
 	defer cancel()
 	// docker save <image> | msb image load -i - -t <tag>
 	load := exec.CommandContext(saveCtx, binary, "image", "load", "-i", "-", "-t", tag)
+	load.WaitDelay = 2 * time.Second
 	save := exec.CommandContext(saveCtx, "docker", "save", image)
+	save.WaitDelay = 2 * time.Second
 	saveStdout, err := save.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -321,6 +427,10 @@ func (s *msbSandbox) ensureImage(ctx context.Context, binary string) (string, er
 		return "", fmt.Errorf("docker save %s: %w", image, err)
 	}
 	if err := load.Run(); err != nil {
+		// The load failed: the save writer would block on the pipe forever.
+		// Kill it and reap it so no docker save is left behind.
+		_ = save.Process.Kill()
+		_ = save.Wait()
 		return "", fmt.Errorf("msb image load %s: %w: %s", tag, err, strings.TrimSpace(loadErrors.String()))
 	}
 	if err := save.Wait(); err != nil {
@@ -330,9 +440,14 @@ func (s *msbSandbox) ensureImage(ctx context.Context, binary string) (string, er
 }
 
 // classifyMsbResourceExhaustion maps confident msb create failure patterns to
-// the typed resources-exhausted error. Unmatched failures return nil.
+// the typed resources-exhausted error. Disk-full failures are classified as
+// their own maintenance error (ordinary error semantics, honest wording);
+// everything unmatched returns nil so the node retry policy stays available.
 func classifyMsbResourceExhaustion(output []byte, requestedMiB int64) error {
 	message := strings.ToLower(string(output))
+	if strings.Contains(message, diskFullPattern) {
+		return fmt.Errorf("执行机器磁盘空间不足，无法启动 Microsandbox 虚拟机：%s", firstLine(string(output)))
+	}
 	for _, pattern := range resourceExhaustedPatterns {
 		if strings.Contains(message, pattern) {
 			available, requested := hostMemoryHeadroom(requestedMiB)
@@ -369,7 +484,7 @@ func hostMemoryHeadroom(requestedMiB int64) (available, requested int64) {
 
 func (s *msbSandbox) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if err := s.ensureStarted(ctx); err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	return s.execOnce(ctx, command, sink)
 }
@@ -377,7 +492,7 @@ func (s *msbSandbox) Exec(ctx context.Context, command CommandSpec, sink EventSi
 func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink EventSink) (out string, err error) {
 	command, err = sandboxCommandEnvironment(ctx, command, s.profile.Environment)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	binary, err := s.binary()
 	if err != nil {
@@ -403,13 +518,28 @@ func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink Eve
 		args = append(args, "-e", environment)
 	}
 	argv := dockerWorkspaceExecArgv(command.Argv)
+	if command.OwnProcessGroup && s.guestSuperviseSupported(ctx, binary) {
+		// The task cancel/timeout kills the host `msb exec` client; the
+		// subreaper supervisor inside the VM owns the CLI and its spawned
+		// shells, so the stop below reaps anything still running.
+		processFile := "/tmp/agentflow-process-" + cryptorand.Text() + ".pid"
+		argv = dockerConversationProcessArgv(processFile, argv)
+		defer func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stopArgs := append([]string{"exec", s.name, "--no-tty", "--"}, dockerConversationStopArgv(processFile)...)
+			if stopErr := exec.CommandContext(stopCtx, binary, stopArgs...).Run(); stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("停止 Microsandbox CLI 子进程失败: %w", stopErr))
+			}
+		}()
+	}
 	// Secret values never appear in argv: they reach the VM through a 0600
 	// file copied into the instance's private tmpfs and are sourced, then
 	// removed, before the real command runs (host `ps` cannot read them).
 	if len(secretEnv) > 0 {
 		guestFile, cleanup, err := s.stageSecrets(ctx, binary, secretEnv)
 		if err != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 		}
 		defer cleanup()
 		argv = msbSecretsArgv(guestFile, argv)
@@ -418,6 +548,20 @@ func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink Eve
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Stdin = command.Stdin
 	return runCommand(cmd, sink, command)
+}
+
+// guestSuperviseSupported reports once per instance whether the VM can run
+// the python3 subreaper supervisor (same requirement as the Docker driver).
+func (s *msbSandbox) guestSuperviseSupported(ctx context.Context, binary string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.superviseKnown {
+		return s.superviseGuest
+	}
+	s.superviseKnown = true
+	probe := exec.CommandContext(ctx, binary, "exec", s.name, "--no-tty", "--", "python3", "-c", "import ctypes")
+	s.superviseGuest = probe.Run() == nil
+	return s.superviseGuest
 }
 
 // guestWorkdir translates a host workspace path into the in-VM mount. Paths
@@ -445,6 +589,12 @@ func (s *msbSandbox) guestWorkdir(workingDir string) string {
 	}
 }
 
+// msbSecretsLaunch sources the staged secret file ($1), removes it from the
+// instance tmpfs, then execs the real command ($@ after shift). It runs via
+// `sh -lc "$script" msb-secret-launch <guestFile> <argv...>`: POSIX assigns
+// the first operand after -c to $0, so msb-secret-launch is the script name
+// ($0) and $1 is the secret file. shift then leaves exactly the original
+// command in $@.
 const msbSecretsLaunch = `set -a
 if [ -f "$1" ]; then
   . "$1"
@@ -456,12 +606,16 @@ exec "$@"
 `
 
 func msbSecretsArgv(guestFile string, argv []string) []string {
-	out := []string{"sh", "-lc", msbSecretsLaunch, guestFile}
+	out := []string{"sh", "-lc", msbSecretsLaunch, "msb-secret-launch", guestFile}
 	return append(out, argv...)
 }
 
 // stageSecrets writes the task-scoped secret values to a host-side 0600 file
-// and copies it into the instance's private tmpfs, returning the guest path.
+// outside the mounted workspace and copies it into the instance's private
+// tmpfs, returning the guest path. The host copy lives in a private temp
+// directory (not the workspace): the workspace is mounted into the VM, so a
+// workspace copy would be readable from inside the guest. cleanup removes
+// both copies even when the copy step never ran.
 func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv map[string]string) (string, func(), error) {
 	keys := make([]string, 0, len(secretEnv))
 	for key := range secretEnv {
@@ -470,27 +624,55 @@ func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv 
 	sort.Strings(keys)
 	var builder strings.Builder
 	for _, key := range keys {
-		builder.WriteString(shellSingleQuote(key) + "=" + shellSingleQuote(secretEnv[key]) + "\n")
+		// The file is sourced by sh: the key must stay a bare identifier
+		// (quoting it turns the line into a command, not an assignment) and
+		// only the value may be quoted.
+		if !msbSecretKeyValid(key) {
+			continue
+		}
+		builder.WriteString(key + "=" + shellSingleQuote(secretEnv[key]) + "\n")
 	}
-	hostFile := filepath.Join(s.workspace, ".agentflow", "secrets-"+cryptorand.Text()+".env")
-	if err := os.MkdirAll(filepath.Dir(hostFile), 0o700); err != nil {
+	hostDir, err := os.MkdirTemp("", "agentflow-msb-secrets")
+	if err != nil {
 		return "", nil, err
+	}
+	hostFile := filepath.Join(hostDir, "secrets.env")
+	guestPath := msbSecretsMount + "/" + filepath.Base(hostFile)
+	cleanup := func() {
+		_ = os.Remove(hostFile)
+		_ = os.Remove(hostDir)
 	}
 	if err := os.WriteFile(hostFile, []byte(builder.String()), 0o600); err != nil {
+		cleanup()
 		return "", nil, err
 	}
-	guestPath := msbSecretsMount + "/" + filepath.Base(hostFile)
 	copyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := exec.CommandContext(copyCtx, binary, "copy", hostFile, s.name+":"+guestPath).Run(); err != nil {
-		_ = os.Remove(hostFile)
+		cleanup()
 		return "", nil, fmt.Errorf("msb copy secrets: %w", err)
 	}
-	_ = os.Remove(hostFile)
-	cleanup := func() {}
+	cleanup()
 	return guestPath, cleanup, nil
 }
 
 func (s *msbSandbox) Recreate(ctx context.Context) error { return nil }
 
 func (s *msbSandbox) BindWorkspace(ctx context.Context) error { return nil }
+
+// msbSecretKeyValid accepts only identifiers a sourced sh file can export.
+func msbSecretKeyValid(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i, char := range key {
+		switch {
+		case char == '_' ||
+			char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z':
+		case i > 0 && char >= '0' && char <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}

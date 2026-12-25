@@ -11,6 +11,25 @@ import (
 	"agentflow/internal/repo"
 )
 
+// reportingMicrosandboxRunner marks a runner as fully Microsandbox-capable:
+// admission reads the structured readiness report and the runner version, not
+// the legacy boolean bit.
+func reportingMicrosandboxRunner(runner domain.Runner) domain.Runner {
+	runner.RunnerVersion = domain.RunnerVersionMicrosandbox
+	runner.MicrosandboxReadiness = readyMicrosandboxReport(time.Now().UTC())
+	runner.MicrosandboxAvailable = true
+	return runner
+}
+
+// brokenMicrosandboxRunner revokes capability the way a real runner does: its
+// latest completed readiness round fails.
+func brokenMicrosandboxRunner(runner domain.Runner) domain.Runner {
+	runner.MicrosandboxReadiness = readyMicrosandboxReport(time.Now().UTC())
+	runner.MicrosandboxReadiness.Checks[4] = domain.MicrosandboxCheck{Key: domain.MicrosandboxCheckDocker, Status: domain.MicrosandboxCheckFailed, Reason: "Docker 构建环境不可用"}
+	runner.MicrosandboxAvailable = false
+	return runner
+}
+
 func TestAutomaticSOPSandboxFiltersMicrosandboxBeforeAgentSelection(t *testing.T) {
 	e, store := retryEngine(t)
 	micro := domain.SandboxProfile{ID: "micro-candidate", Name: "Micro", ProjectID: "platform", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine"}}
@@ -22,7 +41,7 @@ func TestAutomaticSOPSandboxFiltersMicrosandboxBeforeAgentSelection(t *testing.T
 		runner     domain.Runner
 		compatible bool
 	}{
-		{name: "online capable", runner: domain.Runner{Status: "online", OS: "linux", MicrosandboxAvailable: true}, compatible: true},
+		{name: "online capable", runner: reportingMicrosandboxRunner(domain.Runner{Status: "online", OS: "linux"}), compatible: true},
 		{name: "online unreported", runner: domain.Runner{Status: "online", OS: "linux"}, compatible: false},
 		{name: "offline", runner: domain.Runner{Status: "offline", OS: "linux", MicrosandboxAvailable: true}, compatible: false},
 		{name: "non Linux", runner: domain.Runner{Status: "online", OS: "darwin", MicrosandboxAvailable: true}, compatible: false},
@@ -60,7 +79,7 @@ func TestCloudPoolRebindUsesMicrosandboxCompatibility(t *testing.T) {
 	e, store := retryEngine(t)
 	const label = "pool=micro-rebind"
 	e.ConfigureCloudRunnerPool(CloudRunnerPool{Label: label, Projects: []string{"platform"}, Required: true})
-	runner := domain.Runner{ID: "micro-rebind-runner", Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionGitSSH, Labels: []string{label}, MicrosandboxAvailable: true}
+	runner := reportingMicrosandboxRunner(domain.Runner{ID: "micro-rebind-runner", Status: "online", OS: "linux", Labels: []string{label}})
 	if err := store.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +108,7 @@ func TestAutomaticSOPSandboxPoolRequiresOneCompatibleMicrosandboxRunner(t *testi
 	if err := store.PutSandbox(micro); err != nil {
 		t.Fatal(err)
 	}
-	compatible := domain.Runner{ID: "pool-micro-compatible", Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionGitSSH, Labels: []string{label}, MicrosandboxAvailable: true}
+	compatible := reportingMicrosandboxRunner(domain.Runner{ID: "pool-micro-compatible", Status: "online", OS: "linux", Labels: []string{label}})
 	incompatible := domain.Runner{ID: "pool-micro-incompatible", Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionGitSSH, Labels: []string{label}}
 	for _, runner := range []domain.Runner{incompatible, compatible} {
 		if err := store.PutRunner(runner); err != nil {
@@ -178,13 +197,12 @@ func TestSOPSelectionRechecksLiveMicrosandboxRunnerCapability(t *testing.T) {
 	if err := store.PutSandbox(micro); err != nil {
 		t.Fatal(err)
 	}
-	runner := domain.Runner{ID: "live-recheck-runner", Status: "online", OS: "linux", MicrosandboxAvailable: true}
+	runner := reportingMicrosandboxRunner(domain.Runner{ID: "live-recheck-runner", Status: "online", OS: "linux"})
 	if err := store.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
 	e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string {
-		runner.MicrosandboxAvailable = false
-		if err := store.PutRunner(runner); err != nil {
+		if err := store.PutRunner(brokenMicrosandboxRunner(runner)); err != nil {
 			t.Fatal(err)
 		}
 		return micro.ID
@@ -209,7 +227,7 @@ func TestSOPPreflightUsesMicrosandboxRunnerCapability(t *testing.T) {
 	if err := store.PutWorkflow(wf); err != nil {
 		t.Fatal(err)
 	}
-	runner := domain.Runner{ID: "preflight-micro-runner", Name: "KVM", Status: "online", OS: "linux", RunnerVersion: domain.RunnerVersionGitSSH, MicrosandboxAvailable: true}
+	runner := reportingMicrosandboxRunner(domain.Runner{ID: "preflight-micro-runner", Name: "KVM", Status: "online", OS: "linux"})
 	if err := store.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
@@ -217,12 +235,20 @@ func TestSOPPreflightUsesMicrosandboxRunnerCapability(t *testing.T) {
 	if _, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec); err != nil {
 		t.Fatalf("compatible Microsandbox runner was rejected: %v", err)
 	}
-	runner.MicrosandboxAvailable = false
-	if err := store.PutRunner(runner); err != nil {
+	if err := store.PutRunner(brokenMicrosandboxRunner(runner)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec); err == nil || !strings.Contains(err.Error(), "不支持沙箱") {
-		t.Fatalf("incompatible Microsandbox runner error = %v", err)
+	// A pinned Microsandbox machine that lost readiness is preflight output
+	// (HTTP 200 with a blocker + per-machine issue), not a preflight error.
+	out, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec)
+	if err != nil {
+		t.Fatalf("incompatible Microsandbox runner must be a blocker, not an error: %v", err)
+	}
+	if out.Blocker == "" || !strings.Contains(out.Blocker, "无法运行 Microsandbox") {
+		t.Fatalf("incompatible Microsandbox runner blocker = %q", out.Blocker)
+	}
+	if len(out.Issues) == 0 || out.Issues[0].MachineID != runner.ID {
+		t.Fatalf("incompatible Microsandbox runner issues = %+v", out.Issues)
 	}
 }
 
@@ -283,20 +309,18 @@ func TestScheduledMicrosandboxOverrideFreezesRunSnapshot(t *testing.T) {
 
 func TestCandidateMicrosandboxCompatibilityUsesLatestRunnerReport(t *testing.T) {
 	e, store := retryEngine(t)
-	runner := domain.Runner{ID: "candidate-live-runner", Status: "online", OS: "linux", MicrosandboxAvailable: true}
+	runner := reportingMicrosandboxRunner(domain.Runner{ID: "candidate-live-runner", Status: "online", OS: "linux"})
 	if err := store.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
 	candidate := autoAssignCandidate{runner: runner}
-	runner.MicrosandboxAvailable = false
-	if err := store.PutRunner(runner); err != nil {
+	if err := store.PutRunner(brokenMicrosandboxRunner(runner)); err != nil {
 		t.Fatal(err)
 	}
 	if e.candidateSupportsSandbox(candidate, domain.SandboxDriverMicrosandbox) {
 		t.Fatal("auto assignment reused a stale Microsandbox capability report")
 	}
-	runner.MicrosandboxAvailable = true
-	if err := store.PutRunner(runner); err != nil {
+	if err := store.PutRunner(reportingMicrosandboxRunner(runner)); err != nil {
 		t.Fatal(err)
 	}
 	if !e.candidateSupportsSandbox(candidate, domain.SandboxDriverMicrosandbox) {
@@ -311,11 +335,11 @@ func TestCandidateSupportsMicrosandboxOnlyOnCompatibleTargets(t *testing.T) {
 		runner domain.Runner
 		want   bool
 	}{
-		{name: "online Linux capable", runner: domain.Runner{ID: "runner", Status: "online", OS: "linux", MicrosandboxAvailable: true}, want: true},
+		{name: "online Linux capable", runner: reportingMicrosandboxRunner(domain.Runner{ID: "runner", Status: "online", OS: "linux"}), want: true},
 		{name: "online Linux unreported", runner: domain.Runner{ID: "runner", Status: "online", OS: "linux"}, want: false},
-		{name: "online Linux false", runner: domain.Runner{ID: "runner", Status: "online", OS: "linux", MicrosandboxAvailable: false}, want: false},
-		{name: "offline", runner: domain.Runner{ID: "runner", Status: "offline", OS: "linux", MicrosandboxAvailable: true}, want: false},
-		{name: "non Linux", runner: domain.Runner{ID: "runner", Status: "online", OS: "darwin", MicrosandboxAvailable: true}, want: false},
+		{name: "online Linux false", runner: brokenMicrosandboxRunner(domain.Runner{ID: "runner", Status: "online", OS: "linux"}), want: false},
+		{name: "offline", runner: reportingMicrosandboxRunner(domain.Runner{ID: "runner", Status: "offline", OS: "linux"}), want: false},
+		{name: "non Linux", runner: reportingMicrosandboxRunner(domain.Runner{ID: "runner", Status: "online", OS: "darwin"}), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := store.PutRunner(tc.runner); err != nil {

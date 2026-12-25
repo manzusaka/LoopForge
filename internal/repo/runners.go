@@ -235,7 +235,7 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 	if v.MaxConcurrency < 1 {
 		v.MaxConcurrency = 1
 	}
-	return map[string]any{
+	values := map[string]any{
 		"id": v.ID, "name": v.Name, "status": v.Status, "os": v.OS, "arch": v.Arch,
 		"runner_version": v.RunnerVersion, "labels": jsonBytes(v.Labels), "max_concurrency": v.MaxConcurrency,
 		"native_sandbox_available": v.NativeSandboxAvailable,
@@ -243,7 +243,19 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 		"owner_user_id":            nullableInt64(v.OwnerUserID), "session_token_hash": v.SessionTokenHash,
 		"session_expires_at": v.SessionExpiresAt, "runtimes": jsonBytes(v.Runtimes),
 		"last_seen_at": v.LastSeenAt, "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
-	}, nil
+	}
+	// A nil report leaves the persisted report columns untouched: an update
+	// that carries no report must not erase a runner's latest readiness.
+	if v.MicrosandboxReadiness != nil {
+		raw, err := json.Marshal(v.MicrosandboxReadiness)
+		if err != nil {
+			return nil, err
+		}
+		values["microsandbox_readiness"] = raw
+		values["microsandbox_checked_at"] = v.MicrosandboxReadiness.CheckedAt
+		values["microsandbox_available"] = v.MicrosandboxReadiness.Ready()
+	}
+	return values, nil
 }
 
 // SetRunnerDisplayName updates the owner's label independently of the name

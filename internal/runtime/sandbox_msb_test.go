@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,7 +23,7 @@ func installFakeMSB(t *testing.T) string {
 	content := `#!/bin/sh
 echo "$@" >> "$MSB_LOG"
 case "$1" in
-  inspect) [ "$MSB_INSPECT" = "exists" ] || { echo "sandbox not found" >&2; exit 1; } ;;
+  inspect) if [ "$MSB_INSPECT" = "exists" ]; then printf '%s' "$MSB_INSPECT_JSON"; else echo "sandbox not found" >&2; exit 1; fi ;;
   image)
     case "$2" in
       inspect) [ "$MSB_IMAGE" = "preset" ] || { echo "image not found" >&2; exit 1; } ;;
@@ -225,6 +226,46 @@ func TestMSBSecretsNeverAppearInArgv(t *testing.T) {
 	if !strings.Contains(joined, "copy") || !strings.Contains(joined, msbSecretsMount) {
 		t.Fatalf("secrets must travel through the tmpfs copy channel: %s", joined)
 	}
+	// The secrets launcher must never push the secret file into $0: the
+	// command name after shift is the real argv[0], not the file path.
+	if !strings.Contains(joined, "msb-secret-launch") {
+		t.Fatalf("secrets wrapper must reserve $0 for the launcher name: %s", joined)
+	}
+}
+
+// TestMSBSecretsLaunchScriptActuallyExecutesCommand runs the exact composed
+// secrets-launcher argv with the host shell: the script must source the file
+// at $1, delete it from the tmpfs, and exec the original command with the
+// secret exported — none of which a pure argv recorder can prove.
+func TestMSBSecretsLaunchScriptActuallyExecutesCommand(t *testing.T) {
+	dir := t.TempDir()
+	guestFile := filepath.Join(dir, "secrets.env")
+	// stageSecrets writes the key as a bare identifier and quotes only the
+	// value; a quoted key would not source as an assignment.
+	if err := os.WriteFile(guestFile, []byte("MSB_TEST_SECRET=value123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(dir, "out")
+	argv := msbSecretsArgv(guestFile, []string{"sh", "-c", `printf '%s' "$MSB_TEST_SECRET" > "` + outFile + `"`})
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("secrets launcher failed: %v: %s", err, output)
+	}
+	content, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "value123" {
+		t.Fatalf("command must see the secret variable, got %q (argv: %v)", content, argv)
+	}
+	for _, item := range argv {
+		if strings.Contains(item, "value123") {
+			t.Fatal("secret value leaked into the exec argv")
+		}
+	}
+	if _, err := os.Stat(guestFile); !os.IsNotExist(err) {
+		t.Fatalf("the tmpfs secret file must be removed after sourcing, stat err=%v", err)
+	}
 }
 
 func TestMSBCloseOnlyTouchesItsOwnName(t *testing.T) {
@@ -279,6 +320,60 @@ func TestMSBCreateResourceExhaustionIsTyped(t *testing.T) {
 	}
 	if exhausted.AvailableMiB <= 0 {
 		t.Fatal("the error must read the host memory headroom")
+	}
+}
+
+// TestMSBRefusesForeignSameNameInstance: a same-name instance without the
+// platform's managed labels is never taken over.
+func TestMSBRefusesForeignSameNameInstance(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	t.Setenv("MSB_INSPECT", "exists")
+	t.Setenv("MSB_INSPECT_JSON", `{"labels":{"other":"1"}}`)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}}, nil); err == nil || !strings.Contains(err.Error(), "受管标签") {
+		t.Fatalf("a foreign same-name instance must be refused, got %v", err)
+	}
+	for _, line := range msbLogLines(t, log) {
+		if strings.HasPrefix(line, "create") || strings.HasPrefix(line, "stop") || strings.HasPrefix(line, "rm") {
+			t.Fatalf("a foreign instance must not be created, stopped or removed: %s", line)
+		}
+	}
+}
+
+// TestMSBCloseCleansPartiallyCreatedInstance: a create that failed after the
+// VM may exist must still be stop+rm'ed by Close.
+func TestMSBCloseCleansPartiallyCreatedInstance(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	t.Setenv("MSB_CREATE_FAIL", "1")
+	t.Setenv("MSB_CREATE_STDERR", "error: internal error after create")
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}}, nil); err == nil {
+		t.Fatal("the failing create must surface")
+	}
+	if err := sandbox.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var stop, rm bool
+	for _, line := range msbLogLines(t, log) {
+		if strings.HasPrefix(line, "stop agentflow-msb-run-1") {
+			stop = true
+		}
+		if strings.HasPrefix(line, "rm agentflow-msb-run-1") {
+			rm = true
+		}
+	}
+	if !stop || !rm {
+		t.Fatalf("Close must clean up after a failed create: %v", msbLogLines(t, log))
 	}
 }
 

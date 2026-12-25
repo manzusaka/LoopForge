@@ -15,7 +15,7 @@ import (
 
 const processWaitDelay = time.Second
 
-var errProcessNotStarted = errors.New("process was not started")
+var ErrProcessNotStarted = errors.New("process was not started")
 
 func waitForProcessTerminalDrain(ctx context.Context, terminal, finished <-chan struct{}) bool {
 	select {
@@ -49,7 +49,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 		var err error
 		bridge, err = newClaudeLoginBridge(cmd, command)
 		if err != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 		}
 		defer bridge.close()
 	}
@@ -58,7 +58,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 		var err error
 		codex, err = newCodexSOPClient(cmd, command.codexSOP)
 		if err != nil {
-			return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
+			return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 		}
 		defer codex.close()
 	}
@@ -103,7 +103,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 			// diagnostic points at the oversized argument, not the CLI.
 			err = fmt.Errorf("%w (a single argument exceeds the ~128KiB kernel limit; pass long prompts on stdin or in a file)", err)
 		}
-		err = fmt.Errorf("%w: %w", errProcessNotStarted, err)
+		err = fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
 	if cmd.Process != nil && cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

@@ -230,7 +230,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
 		compatible := runner.SupportsNativeSandbox(profile.Driver)
 		if profile.Driver == domain.SandboxDriverMicrosandbox {
-			compatible = runner.SupportsMicrosandbox()
+			compatible = runner.MicrosandboxAdmissionReady(time.Now())
 		}
 		if !compatible {
 			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)

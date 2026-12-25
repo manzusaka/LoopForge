@@ -140,8 +140,11 @@ func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) 
 		return true
 	case domain.SandboxDriverMicrosandbox:
 		// A heartbeat may revoke capability after this candidate was assembled.
+		// A transient checking flag on top of a fresh passing report stays
+		// usable: admission reads the last finished report, not the in-flight
+		// round.
 		current, ok := e.repo.Runner(c.runner.ID)
-		return ok && current.SupportsMicrosandbox()
+		return ok && current.MicrosandboxAdmissionReady(time.Now())
 	default:
 		return c.runner.SupportsNativeSandbox(driver)
 	}
@@ -266,7 +269,7 @@ func (e *Engine) microsandboxSummaryIssues(ec domain.TelemetryContext, now time.
 		var reasons []string
 		if platform {
 			if !microsandboxPlatformAvailable() {
-				reasons = []string{"平台当前不支持 Microsandbox（仅限开启 KVM 的 Linux x86_64/arm64 执行机器）"}
+				reasons = microsandboxPlatformReasons()
 			}
 		} else {
 			reasons = microsandboxUnavailableReasons(runner, now)
@@ -378,7 +381,7 @@ func runnerExcluded(run domain.Run, candidate autoAssignCandidate) bool {
 	if report == nil {
 		return true
 	}
-	return !(report.CheckedAt.After(excludedAt) && candidate.runner.SupportsMicrosandbox())
+	return !(report.CheckedAt.After(excludedAt) && candidate.runner.MicrosandboxAdmissionReady(time.Now()))
 }
 
 func (e *Engine) checkAutoRunReachable(run domain.Run, now time.Time) string {
@@ -454,7 +457,12 @@ func (e *Engine) autoAssignEvaluator() *repo.AutoAssignEvaluator {
 // checkPinnedRunReachable evaluates a queued run waiting on one fixed machine.
 // The offline grace applies to every driver (the SPEC extends the existing
 // two-minute grace to pinned queues); a Microsandbox machine that is online
-// but no longer ready fails immediately instead of transferring elsewhere.
+// but whose latest completed report no longer passes fails immediately
+// instead of transferring elsewhere. A transient checking flag never fails
+// the run: while a fresh passing report exists the run stays queued (the
+// runner-local pre-launch recheck stays the authority), a machine that never
+// reported yet is a transient unknown that its first round will settle, and
+// a stale report is refreshed by the 150-180s loop before anything is judged.
 func (e *Engine) checkPinnedRunReachable(run domain.Run, runner *domain.Runner, now time.Time) string {
 	if runner == nil {
 		return ""
@@ -468,12 +476,32 @@ func (e *Engine) checkPinnedRunReachable(run domain.Run, runner *domain.Runner, 
 		// then promoted normally.
 		return ""
 	}
-	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil &&
-		snapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
-		if reasons := microsandboxUnavailableReasons(*runner, now); len(reasons) > 0 {
-			return fmt.Sprintf("执行机器 %s Microsandbox 依赖失效：%s，请修复后重试", name, strings.Join(reasons, "；"))
-		}
+	snapshot := run.WorkflowSnapshot.SandboxSnapshot
+	if snapshot == nil || snapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		return ""
 	}
+	if runner.MicrosandboxAdmissionReady(now) {
+		return ""
+	}
+	if runner.RunnerVersion == "" || !domain.RunnerVersionAtLeast(runner.RunnerVersion, domain.RunnerVersionMicrosandbox) {
+		return fmt.Sprintf("执行机器 %s Runner 版本过低（Microsandbox 需要 %s 及以上），排队任务已失败；升级 Runner 后请重新启动",
+			name, domain.RunnerVersionMicrosandbox)
+	}
+	if runner.MicrosandboxReadiness == nil {
+		// Never reported: the first readiness round lands within minutes, so
+		// this is a transient unknown, not a dependency failure.
+		return ""
+	}
+	if now.Sub(runner.MicrosandboxReadiness.CheckedAt) <= domain.MicrosandboxReadinessTTL && !runner.MicrosandboxReadiness.CheckedAt.IsZero() {
+		// A fresh report that no longer passes: the machine's dependencies
+		// broke while the run was waiting.
+		summary := runner.MicrosandboxReadiness.Summary()
+		if summary == "" {
+			summary = "就绪检测未通过"
+		}
+		return fmt.Sprintf("执行机器 %s Microsandbox 依赖失效：%s，请修复后重试", name, summary)
+	}
+	// Stale report: the background loop refreshes it; judge the fresh one.
 	return ""
 }
 

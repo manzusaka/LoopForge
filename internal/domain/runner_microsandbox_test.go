@@ -133,3 +133,60 @@ func TestMicrosandboxReadinessTimeoutIsNotPassed(t *testing.T) {
 		t.Fatal("timeout must never read as passed")
 	}
 }
+
+func TestMicrosandboxReadinessRequiresAllFiveChecks(t *testing.T) {
+	now := time.Now()
+	partial := readyReport(now)
+	partial.Checks = partial.Checks[:2] // only os_arch + runner_version passed
+	if partial.Ready() {
+		t.Fatal("a report missing three of the five checks must never read as ready")
+	}
+	duplicated := readyReport(now)
+	duplicated.Checks = append(duplicated.Checks, duplicated.Checks[4])
+	if duplicated.Ready() {
+		t.Fatal("a duplicated check key must never read as ready")
+	}
+}
+
+func TestMicrosandboxReadinessOSArchTimeoutIsNotUnsupported(t *testing.T) {
+	now := time.Now()
+	runner := Runner{OS: "linux", Arch: "amd64", RunnerVersion: RunnerVersionMicrosandbox, Status: RunnerStatusOnline}
+	report := readyReport(now)
+	report.Checks[0] = MicrosandboxCheck{Key: MicrosandboxCheckOSArch, Status: MicrosandboxCheckTimeout, Reason: "检测超时"}
+	runner.MicrosandboxReadiness = report
+	if got := runner.MicrosandboxReadinessState(now); got != MicrosandboxStateNotReady {
+		t.Fatalf("os_arch timeout state=%s, want not_ready (unsupported is for explicit failures)", got)
+	}
+	summary := runner.MicrosandboxReadiness.Summary()
+	if !contains(summary, "操作系统/架构") || !contains(summary, "检测超时") {
+		t.Fatalf("summary %q must name the timed-out os_arch check", summary)
+	}
+}
+
+func TestMicrosandboxAdmissionReadyIgnoresTransientChecking(t *testing.T) {
+	now := time.Now()
+	runner := Runner{OS: "linux", Arch: "amd64", RunnerVersion: RunnerVersionMicrosandbox, Status: RunnerStatusOnline,
+		MicrosandboxReadiness: readyReport(now)}
+	if !runner.MicrosandboxAdmissionReady(now) {
+		t.Fatal("a fresh passing report must qualify admission")
+	}
+	runner.MicrosandboxChecking = true
+	if !runner.MicrosandboxAdmissionReady(now) {
+		t.Fatal("a transient checking flag must not fail admission when the last report passed")
+	}
+	if runner.MicrosandboxReadinessState(now) != MicrosandboxStateChecking {
+		t.Fatal("the visible state must still read as checking for display")
+	}
+	if runner.SupportsMicrosandbox() {
+		t.Fatal("SupportsMicrosandbox keeps its strict non-checking semantics")
+	}
+	stale := runner
+	stale.MicrosandboxReadiness = readyReport(now.Add(-MicrosandboxReadinessTTL - time.Minute))
+	if stale.MicrosandboxAdmissionReady(now) {
+		t.Fatal("a stale report must not qualify admission")
+	}
+	noReport := Runner{OS: "linux", RunnerVersion: RunnerVersionMicrosandbox, Status: RunnerStatusOnline}
+	if noReport.MicrosandboxAdmissionReady(now) {
+		t.Fatal("a runner without a report must not qualify admission")
+	}
+}

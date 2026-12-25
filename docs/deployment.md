@@ -219,6 +219,26 @@ image store. Other creation errors are reported normally.
 
 Image builds and browser sidecars run separately from the workspace container.
 
+### Microsandbox sandboxes
+
+Microsandbox (`msb`) sandboxes start one micro-VM per task on Linux execution machines with KVM. Requirements per execution machine (platform worker or Runner), x86_64 or arm64:
+
+| Component | Minimum |
+|---|---|
+| OS / architecture | Linux x86_64 or arm64 |
+| KVM | `/dev/kvm` readable **and** writable by the user running the Runner |
+| Microsandbox CLI | `msb` on the Runner user's `PATH` |
+| Runner version | `0.14.0` or later (older Runners never report readiness and are filtered out) |
+| Docker | working daemon; sandbox images are imported from `docker save` |
+
+Storage root protection: `msb` refuses to operate on a catalog that lives in a directory other accounts can reach (`error: io error: catalog ancestor / permits path substitution; use a storage root protected from other accounts`). Make sure the msb storage root (and its parents up to a safe point) is owned by the Runner's user and not group/world writable — typically `~/.local/share/microsandbox` on the Runner account — and never run the Runner as a user whose home is `/`. Run `msb doctor` on the machine to diagnose storage root, KVM and permissions problems; the machine card's runtime check failure includes `msb doctor` in its fix hint.
+
+Readiness reporting: each Runner runs a read-only probe round every 150–180 seconds (`msb --version`, `msb image list`, `docker version`, `/dev/kvm`, runner version) and reports the result with its heartbeat. A report stays trusted for 30 minutes; users with machine access can trigger a manual refresh from the machine card. A transient "checking" state never fails queued runs — admission decisions read the last completed report, and every actual launch re-runs the full check locally before any VM is created.
+
+Preset images (optional but recommended): a sandbox whose Dockerfile is unchanged reuses the first msb image tagged `agentflow/<digest>`, where `<digest>` is the first 8 bytes of the SHA-256 over the effective Dockerfile content, a NUL byte, then each companion file's name and bytes sorted by name. Without the preset tag the first start builds the Dockerfile with Docker (`docker build`) and streams it into the msb image store (`docker save <image> | msb image load -i - -t agentflow/<digest>`), which can take minutes on the first run. To preseed, compute the digest the same way on a trusted machine, build the Dockerfile with Docker, then import it with the `msb image load` command above. `msb image list` shows which `agentflow/*` tags already exist.
+
+Resource limits: a profile with explicit CPU/memory values translates to `--cpus`/`--memory` on `msb create`. When a VM launch fails because the host is out of free memory or KVM capacity, the run fails terminally with the request and available numbers in the message — no retry, no automatic machine switch, no downgrade to Docker. Instances are created with `--security restricted --deployment-profile multi-tenant`, carry `agentflow.managed=true` and `agentflow.sandbox=<id>` labels, and cleanup only ever touches instances carrying those labels.
+
 ### Slow networks: clone and image build limits
 
 Cloning a repository and building a custom sandbox image report progress while they work, and their errors keep the last lines of Git or Docker output. Conversations show the current Docker build step on the platform and on connected runners. A long, quiet Dockerfile step can continue until its caller or a configured limit stops the build. All settings take Go durations such as `90s` or `20m`. `0` turns a limit off. Set the variables on the platform process or execution machine that runs the command.

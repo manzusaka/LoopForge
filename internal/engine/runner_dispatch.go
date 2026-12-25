@@ -381,7 +381,11 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 		}
 		err := explainGitAuthFailure(runnerNodeError(final.Outputs, msg), strings.TrimSpace(sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token) != "")
 		if state := domain.RunRecoveryForError(err); state == domain.RunRecoverySandboxNotReady || state == domain.RunRecoverySandboxResourcesExhausted {
-			if rebound := e.recordMicrosandboxLaunchFailure(run, runnerID, state, msg); rebound {
+			attempt := 0
+			if nr := run.Nodes[node.ID]; nr != nil {
+				attempt = nr.Attempt
+			}
+			if rebound := e.recordMicrosandboxLaunchFailure(run, runnerID, node.ID, attempt, state, msg); rebound {
 				return "", errRunnerRebound
 			}
 		}
@@ -400,15 +404,19 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 var errRunnerRebound = errors.New("run re-queued after pre-launch sandbox recheck failure")
 
 // recordMicrosandboxLaunchFailure persists the user-facing launch-failure
-// event and, for elastic auto-assigned runs that have not produced any work,
-// returns them to the queue with the failed machine excluded. Pinned runs and
-// runs whose VM already started (resource exhaustion) never rebind.
-func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, state, detail string) bool {
+// event and, for elastic auto-assigned runs whose in-flight node has not
+// produced any work, returns them to the queue with the failed machine
+// excluded. Pinned runs and runs whose VM already started (resource
+// exhaustion) never rebind.
+func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, nodeID string, attempt int, state, detail string) bool {
 	machine := e.runnerDisplayName(runnerID)
 	message := fmt.Sprintf("执行机器 %s Microsandbox 启动前复检未通过：%s。请修复后重试", machine, detail)
 	if state == domain.RunRecoverySandboxResourcesExhausted {
 		occupied, limit := e.runnerRunOccupancy(runnerID)
-		message = fmt.Sprintf("执行机器 %s 物理资源不足：当前并发 %d / %s（未超上限），%s。已直接停止，未重试、未切换机器、未降级。",
+		// The detail carries the typed resource-exhaustion sentence (request
+		// vs. available memory); keep the banner wording complete without
+		// stacking a duplicate prefix on the detail.
+		message = fmt.Sprintf("执行机器 %s：当前并发 %d / %s（未超上限）。物理资源不足，已直接停止，未重试、未切换机器、未降级。详情：%s",
 			machine, occupied, occupancyLimit(limit), detail)
 	}
 	_ = e.repo.AppendRunEvent(run.ID, domain.RunEventLaunchFailed, message, state)
@@ -419,7 +427,7 @@ func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, state
 	if ec.ExecutionPool != domain.ExecutionPoolProjectAuto || ec.WorkflowRunnerPinned || run.IsWorkspace() {
 		return false
 	}
-	requeued, err := e.repo.RequeueAutoRunAfterLaunchFailure(run.ID, runnerID, detail, time.Now().UTC())
+	requeued, err := e.repo.RequeueAutoRunAfterLaunchFailure(run.ID, runnerID, nodeID, attempt, detail, time.Now().UTC())
 	if err != nil {
 		log.Printf("requeue after launch failure: %v", err)
 	}
