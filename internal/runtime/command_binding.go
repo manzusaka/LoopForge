@@ -32,6 +32,19 @@ func upsertEnv(env []string, key, value string) []string {
 	return out
 }
 
+// sandboxWorkspaceGuestMount reports the guest path the sandbox exposes the
+// workspace at, or "" when the sandbox runs without such a mount. Docker
+// containers and Microsandbox VMs both mount the workspace at /workspace, so
+// host paths under the workspace map to /workspace/<rel> for commands inside
+// them; native drivers execute on the host and keep host paths.
+func sandboxWorkspaceGuestMount(sb Sandbox) string {
+	switch sandboxDriver(sb) {
+	case "docker", domain.SandboxDriverMicrosandbox:
+		return "/workspace"
+	}
+	return ""
+}
+
 func bindCommand(ctx context.Context, sandbox Sandbox, workspace string, command CommandSpec, credentials RunCredentials) (CommandSpec, error) {
 	if command.bindingsPrepared {
 		return command, nil
@@ -87,9 +100,9 @@ func bindCommand(ctx context.Context, sandbox Sandbox, workspace string, command
 		if err != nil {
 			return CommandSpec{}, fmt.Errorf("create private temp: %w", err)
 		}
-		if sandboxDriver(sandbox) == "docker" {
-			bound.environment["HOME"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "private-home", provider))
-			bound.environment["TMPDIR"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "tmp", provider))
+		if guest := sandboxWorkspaceGuestMount(sandbox); guest != "" {
+			bound.environment["HOME"] = filepath.ToSlash(filepath.Join(guest, ".agentflow", "private-home", provider))
+			bound.environment["TMPDIR"] = filepath.ToSlash(filepath.Join(guest, ".agentflow", "tmp", provider))
 		} else {
 			bound.environment["HOME"] = hostHome
 			bound.environment["TMPDIR"] = hostTmp
@@ -115,7 +128,7 @@ func bindCommand(ctx context.Context, sandbox Sandbox, workspace string, command
 			if !command.PrivateHome && filepath.IsAbs(bound.environment["HOME"]) {
 				settingsRoot = filepath.Dir(bound.environment["HOME"])
 			}
-			argv, err := BindCodeBuddyCredential(bound.Argv, bound.environment, credentials.CodeBuddy, workspace, settingsRoot, sandboxDriver(sandbox) == "docker")
+			argv, err := BindCodeBuddyCredential(bound.Argv, bound.environment, credentials.CodeBuddy, workspace, settingsRoot, sandboxWorkspaceGuestMount(sandbox) != "")
 			if err != nil {
 				return CommandSpec{}, err
 			}
@@ -298,8 +311,8 @@ func BindAgentCLICommand(sandbox Sandbox, workspace string, command CommandSpec,
 	}
 	env["HOME"] = homeEnv
 	env["TMPDIR"] = tmp
-	if sandboxDriver(sandbox) == "docker" {
-		env["TMPDIR"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "tmp", name))
+	if guest := sandboxWorkspaceGuestMount(sandbox); guest != "" {
+		env["TMPDIR"] = filepath.ToSlash(filepath.Join(guest, ".agentflow", "tmp", name))
 	}
 	return argv, env, nil
 }
@@ -309,8 +322,8 @@ func BindAgentCLICommand(sandbox Sandbox, workspace string, command CommandSpec,
 func privateHomePaths(sandbox Sandbox, workspace string, command CommandSpec) (host, env string) {
 	name := PrivateHomeName(command)
 	host = filepath.Join(workspace, ".agentflow", "private-home", name)
-	if sandboxDriver(sandbox) == "docker" {
-		return host, filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "private-home", name))
+	if guest := sandboxWorkspaceGuestMount(sandbox); guest != "" {
+		return host, filepath.ToSlash(filepath.Join(guest, ".agentflow", "private-home", name))
 	}
 	return host, host
 }
@@ -328,7 +341,7 @@ func bindWorkspaceGitEnvironment(ctx context.Context, sandbox Sandbox, workspace
 		return fmt.Errorf("resolve git runtime dir: %w", err)
 	}
 	runtimePath := func(rel string) string {
-		if sandboxDriver(sandbox) == "docker" {
+		if sandboxWorkspaceGuestMount(sandbox) != "" {
 			return mcpCallGuestPath(rel)
 		}
 		return filepath.Join(runtimeHost, filepath.FromSlash(rel))

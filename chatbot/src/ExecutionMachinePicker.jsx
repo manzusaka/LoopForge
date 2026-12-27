@@ -112,23 +112,27 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
         },
         ...(chat.availableMachines || []).map((row) => {
           const msbState = row.microsandboxState || "unknown";
+          const machineOffline = row.status !== "online";
+          // 历史就绪报告不得在离线机器旁继续作为现行「就绪」标识展示。
           const msbLabel =
-            msbState === "ready"
-              ? uiText("Microsandbox 就绪", "Microsandbox ready")
-              : msbState === "not_ready"
-                ? uiText(
-                    `缺少 Microsandbox 依赖（${row.microsandboxProblems || 0}）`,
-                    `Microsandbox dependencies missing (${row.microsandboxProblems || 0})`,
-                  )
-                : msbState === "upgrade_runner"
-                  ? uiText("需升级 Runner", "Runner upgrade required")
-                  : msbState === "checking"
-                    ? uiText("Microsandbox 检测中", "Microsandbox checking")
-                    : msbState === "stale"
-                      ? uiText("检测结果已过期", "Result stale")
-                      : msbState === "unsupported"
-                        ? uiText("不支持 Microsandbox", "No Microsandbox")
-                        : "";
+            machineOffline && msbState === "ready"
+              ? ""
+              : msbState === "ready"
+                ? uiText("Microsandbox 就绪", "Microsandbox ready")
+                : msbState === "not_ready"
+                  ? uiText(
+                      `缺少 Microsandbox 依赖（${row.microsandboxProblems || 0}）`,
+                      `Microsandbox dependencies missing (${row.microsandboxProblems || 0})`,
+                    )
+                  : msbState === "upgrade_runner"
+                    ? uiText("需升级 Runner", "Runner upgrade required")
+                    : msbState === "checking"
+                      ? uiText("Microsandbox 检测中", "Microsandbox checking")
+                      : msbState === "stale"
+                        ? uiText("检测结果已过期", "Result stale")
+                        : msbState === "unsupported"
+                          ? uiText("不支持 Microsandbox", "No Microsandbox")
+                          : "";
           return {
             id: row.id,
             label: row.name || row.id,

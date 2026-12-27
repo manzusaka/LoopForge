@@ -302,6 +302,7 @@ type TelemetryEvent struct {
 const (
 	RunEventSandboxSelected    = "sandbox.selected"
 	RunEventFailed             = "run.failed"
+	RunEventQueued             = "run.queued"
 	RunEventUndeliveredChanges = "workspace.undelivered_changes"
 	// RunEventExecutionUnbound records an auto-assigned run losing its machine
 	// before the VM started (pre-launch recheck failure) and re-entering the

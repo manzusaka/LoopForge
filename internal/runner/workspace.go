@@ -115,6 +115,20 @@ func (d *Daemon) handleRunnerWorkspaceBrowser(ctx context.Context, request domai
 }
 
 func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerWorkspaceRequest) domain.RunnerWorkspaceResponse {
+	// A manual readiness refresh is a read-only probe round that never touches
+	// the workspace root, the running tasks or the update state, and it blocks
+	// for up to the full probe timeout: dispatch it before updateMu so a
+	// pending self-update or concurrent request is never queued behind it.
+	if request.Operation == domain.RunnerWorkspaceOperationReadiness {
+		if d.updateReady.Load() {
+			return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: "Runner 即将重启，请稍后重试"}
+		}
+		report, err := runtime.RunReadiness(ctx)
+		if err != nil {
+			return domain.RunnerWorkspaceResponse{Status: http.StatusInternalServerError, Error: err.Error()}
+		}
+		return runnerWorkspacePayload(report)
+	}
 	d.updateMu.RLock()
 	defer d.updateMu.RUnlock()
 	if d.updateReady.Load() {
@@ -122,16 +136,6 @@ func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerW
 	}
 	if request.Operation == domain.RunnerWorkspaceOperationRootSettings {
 		return d.workspaceRootSettings(ctx, request.WorkspaceRootSettings)
-	}
-	// A manual readiness refresh is a read-only probe round like the
-	// maintenance operations: it never touches the workspace root or the
-	// running tasks, so it dispatches before the root check.
-	if request.Operation == domain.RunnerWorkspaceOperationReadiness {
-		report, err := runtime.RunReadiness(ctx)
-		if err != nil {
-			return domain.RunnerWorkspaceResponse{Status: http.StatusInternalServerError, Error: err.Error()}
-		}
-		return runnerWorkspacePayload(report)
 	}
 	ctx = d.withDockerRunnerHelperWait(ctx)
 	ctx = gitwork.WithSSHKnownHosts(ctx, request.GitSSHKnownHosts)

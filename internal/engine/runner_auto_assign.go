@@ -175,7 +175,7 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 		// structured microsandbox_no_ready_runner contract instead of the
 		// generic no-machine error (SPEC §5.2).
 		if !wf.AutoSelectSandbox && profile.Driver == domain.SandboxDriverMicrosandbox {
-			if err := e.microsandboxNoReadyRunnerError(ec); err != nil {
+			if err := e.microsandboxNoReadyRunnerError(ec, incompatible); err != nil {
 				return nil, profile, "", err
 			}
 		}
@@ -231,7 +231,7 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 	}
 	if len(compatible) == 0 {
 		if profile.Driver == domain.SandboxDriverMicrosandbox {
-			if err := e.microsandboxNoReadyRunnerError(ec); err != nil {
+			if err := e.microsandboxNoReadyRunnerError(ec, nil); err != nil {
 				return nil, profile, "", err
 			}
 		}
@@ -242,12 +242,25 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 
 // microsandboxNoReadyRunnerError rejects a Microsandbox LOOP with one blocker
 // per candidate machine, offline machines included, so the user sees every
-// reason instead of a generic "no machine" error.
-func (e *Engine) microsandboxNoReadyRunnerError(ec domain.TelemetryContext) error {
+// reason instead of a generic "no machine" error. An empty issue list means
+// every enumerated machine is online and Microsandbox-ready and the loop was
+// filtered out by its own repository/branch/credential constraints — the
+// caller's incompatible reason is the honest failure then, not this summary.
+func (e *Engine) microsandboxNoReadyRunnerError(ec domain.TelemetryContext, incompatible error) error {
 	now := time.Now()
 	issues := e.microsandboxSummaryIssues(ec, now)
 	if len(issues) == 0 {
 		return nil
+	}
+	if incompatible != nil {
+		// A ready machine can still be dropped by loop constraints; report
+		// that alongside the per-machine readiness blockers instead of hiding
+		// it behind a wrong "no ready machine" claim.
+		issues = append(issues, PreflightIssue{
+			Severity: "blocker", Code: "microsandbox_loop_constraint",
+			Message: "LOOP 约束：" + incompatible.Error(),
+			Fix:     "调整 LOOP 的仓库/分支/凭据约束后重试",
+		})
 	}
 	messages := make([]string, 0, len(issues))
 	for _, issue := range issues {

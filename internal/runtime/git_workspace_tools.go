@@ -80,6 +80,7 @@ func ensureDockerGitToolsDirectory(root string) error {
 func prepareWorkspaceGitTools(ctx context.Context, sandbox Sandbox, workspace string, plainHTTP bool) (root, httpBin string, err error) {
 	var host string
 	docker, _ := unwrapSandbox(sandbox).(*dockerSandbox)
+	msb, _ := unwrapSandbox(sandbox).(*msbSandbox)
 	if docker != nil {
 		if docker.workspace != "" {
 			workspace = docker.workspace
@@ -93,12 +94,26 @@ func prepareWorkspaceGitTools(ctx context.Context, sandbox Sandbox, workspace st
 		}
 		root = dockerGitToolsMount
 	} else {
-		host, err = nativeGitToolsRoot()
-		if err != nil {
-			return "", "", err
+		if msb != nil && strings.TrimSpace(msb.workspace) != "" {
+			workspace = msb.workspace
 		}
-		if err := ensureNativeGitToolsRoot(host); err != nil {
-			return "", "", err
+		if msb != nil {
+			// A Microsandbox VM only sees the workspace through its /workspace
+			// mount, so the Git helpers are staged inside the workspace and the
+			// returned root is the guest path the credential helper and PATH
+			// entries must use inside the VM.
+			host, err = msbWorkspaceGitToolsHostDir(workspace)
+			if err != nil {
+				return "", "", err
+			}
+		} else {
+			host, err = nativeGitToolsRoot()
+			if err != nil {
+				return "", "", err
+			}
+			if err := ensureNativeGitToolsRoot(host); err != nil {
+				return "", "", err
+			}
 		}
 		self, err := os.Executable()
 		if err != nil {
@@ -126,6 +141,12 @@ func prepareWorkspaceGitTools(ctx context.Context, sandbox Sandbox, workspace st
 			return "", "", err
 		}
 		root = host
+		if msb != nil {
+			root = msbGuestWorkspacePath(workspace, host)
+			if root == "" {
+				return "", "", fmt.Errorf("Git 凭据辅助目录 %s 不在 Microsandbox 挂载工作区内", host)
+			}
+		}
 	}
 	if err := installWorkspaceGitHelper(ctx, sandbox, host); err != nil {
 		return "", "", err

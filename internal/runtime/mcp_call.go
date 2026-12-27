@@ -89,8 +89,8 @@ func PrepareMCPCall(ctx context.Context, sandbox Sandbox, workspace string, serv
 	configEnv := configHost
 	wrapperEnv := wrapperHost
 	fallback := strings.TrimSpace(self)
-	if sandboxDriver(sandbox) == "docker" {
-		// The container only bind-mounts the workspace. The host platform
+	if sandboxWorkspaceGuestMount(sandbox) != "" {
+		// The container/VM only mounts the workspace. The host platform
 		// binary (AGENTFLOW_BIN on the CVM) is not on that filesystem.
 		helperExec = mcpCallGuestPath("bin/agentflow-helper")
 		configEnv = mcpCallGuestPath("mcp-servers.json")

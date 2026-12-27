@@ -1000,6 +1000,13 @@ func (h *runnersHandlers) runnerHeartbeat(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	expires := now.Add(runnerSessionTTL)
+	// Readiness freshness is judged against the server clock, so the report's
+	// CheckedAt must be the server receive time — never the runner's local
+	// clock, which can drift and permanently mislabel fresh reports as stale
+	// (or trust stale ones). The runner's own timings stay in the report.
+	if input.MicrosandboxReadiness != nil && input.MicrosandboxReadiness.CheckedAt != (time.Time{}) {
+		input.MicrosandboxReadiness.CheckedAt = now
+	}
 	if err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires); err != nil {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

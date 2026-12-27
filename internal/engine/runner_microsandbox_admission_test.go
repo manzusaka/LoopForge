@@ -638,3 +638,63 @@ func TestAutoAssignAllOfflineMachinesSummarizePerMachineIssues(t *testing.T) {
 		t.Fatalf("all-offline start must return 409 microsandbox_no_ready_runner with per-machine issues, got err=%v", startErr)
 	}
 }
+
+// R6-M-3: a successful elastic rebind (pre-launch recheck failure on machine A
+// re-queued to machine B) must not leave a run.launch_failed event behind —
+// the rebind's execution.unbound event is the user-facing banner, and a stale
+// launch-failure banner would later misattribute a different machine's
+// ordinary failure. Terminal paths (resource exhaustion, pinned machines,
+// failed requeues) still write the event (see TestResourceExhaustionFailsWithoutRebind).
+func TestRebindRequeueDoesNotWriteStaleLaunchFailedEvent(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	wf := f.msbWorkflow()
+	readyAt := time.Now().UTC().Add(-time.Minute)
+	broken := f.msbMachine("msb-rebind-stale", 2, readyAt)
+	f.limit(broken.ID, 4)
+
+	started := f.start(wf.ID, f.ec)
+	f.parkDispatchedNode(started.ID, "work")
+	if requeued := f.e.recordMicrosandboxLaunchFailure(f.state(started.ID, "running"), broken.ID, "work", 1,
+		domain.RunRecoverySandboxNotReady, "msb image list 执行失败"); !requeued {
+		t.Fatal("a pristine dispatched node must requeue")
+	}
+	run := f.state(started.ID, "queued")
+	for i := range run.Events {
+		if run.Events[i].Type == domain.RunEventLaunchFailed {
+			t.Fatalf("a successful rebind must not write run.launch_failed; events: %+v", run.Events)
+		}
+	}
+	var unbound bool
+	for i := range run.Events {
+		if run.Events[i].Type == domain.RunEventExecutionUnbound {
+			unbound = true
+		}
+	}
+	if !unbound {
+		t.Fatalf("the rebind must keep its execution.unbound banner event; events: %+v", run.Events)
+	}
+
+	// A requeue that does not happen (node already did work) is terminal for
+	// that machine: the launch-failure event must still be written.
+	withWork := f.start(wf.ID, f.ec)
+	f.parkDispatchedNode(withWork.ID, "work")
+	run = f.state(withWork.ID, "running")
+	run.Nodes["work"].Output = "already did work"
+	if err := f.s.PutRun(run); err != nil {
+		f.t.Fatal(err)
+	}
+	if requeued := f.e.recordMicrosandboxLaunchFailure(f.state(withWork.ID, "running"), broken.ID, "work", 1,
+		domain.RunRecoverySandboxNotReady, "msb image list 执行失败"); requeued {
+		t.Fatal("a node with recorded output must never requeue")
+	}
+	run = f.state(withWork.ID, "running")
+	var launchFailed bool
+	for i := range run.Events {
+		if run.Events[i].Type == domain.RunEventLaunchFailed {
+			launchFailed = true
+		}
+	}
+	if !launchFailed {
+		t.Fatalf("a terminal recheck failure must write run.launch_failed; events: %+v", run.Events)
+	}
+}

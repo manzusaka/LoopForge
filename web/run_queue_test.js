@@ -28,6 +28,7 @@ async function main() {
     'normalizeRunStatus', 'runStatus', 'runFailurePhase', 'runIsGroupMode',
     'runAwaitsConfirmation', 'runHasFailedStep', 'runLiveState', 'runMatchesFilter',
     'runDisplayStatus', 'runDisplayStatusClass', 'runControlSignature', 'runControlToast',
+    'runBannerEventsSignature', 'runLatestEvent',
   ]);
   assert.equal(statuses.runStatus('queued'), '排队中');
   assert.equal(statuses.runStatus('canceled'), '已取消');

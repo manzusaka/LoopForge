@@ -436,12 +436,36 @@ func (e *Engine) rebindOnMicrosandboxLaunch(run domain.Run, runnerID, nodeID str
 // that passes its own recheck.
 var errRunnerRebound = errors.New("run re-queued after pre-launch sandbox recheck failure")
 
-// recordMicrosandboxLaunchFailure persists the user-facing launch-failure
-// event and, for elastic auto-assigned runs whose in-flight node has not
-// produced any work, returns them to the queue with the failed machine
-// excluded. Pinned runs and runs whose VM already started (resource
-// exhaustion) never rebind.
+// recordMicrosandboxLaunchFailure handles a launch failure whose VM never
+// started (pre-launch recheck) or whose host ran out of resources. Elastic
+// auto-assigned runs whose in-flight node has not produced any work return to
+// the queue with the failed machine excluded — that rebind writes its own
+// execution.unbound event and must not leave a run.launch_failed banner
+// behind, which would later misattribute a different machine's ordinary
+// failure. Every terminal path (resource exhaustion, pinned machines, failed
+// requeues) persists the user-facing launch-failure event.
 func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, nodeID string, attempt int, state, detail string) bool {
+	ec := run.ExecutionContext
+	if state == domain.RunRecoverySandboxNotReady &&
+		ec.ExecutionPool == domain.ExecutionPoolProjectAuto && !ec.WorkflowRunnerPinned && !run.IsWorkspace() {
+		requeued, err := e.repo.RequeueAutoRunAfterLaunchFailure(run.ID, runnerID, nodeID, attempt, detail, time.Now().UTC())
+		if err != nil {
+			log.Printf("requeue after launch failure: %v", err)
+		}
+		if requeued {
+			// The requeue rolled every pristine in-flight node back to pending,
+			// so their runner tasks on the failed machine no longer own work:
+			// stop them (queued tasks terminally, live ones via the durable
+			// cancel signal) so the rebound attempt re-dispatches fresh tasks
+			// instead of racing the leftovers.
+			if err := e.cancelRunnerTasksForRun(run.ID); err != nil {
+				log.Printf("cancel runner tasks after requeue %s: %v", run.ID, err)
+			}
+			e.publish(run.ID)
+			e.PromoteQueuedRunsAsync()
+			return true
+		}
+	}
 	machine := e.runnerDisplayName(runnerID)
 	message := fmt.Sprintf("执行机器 %s Microsandbox 启动前复检未通过：%s。请修复后重试", machine, detail)
 	if state == domain.RunRecoverySandboxResourcesExhausted {
@@ -453,31 +477,7 @@ func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, nodeI
 			machine, occupied, occupancyLimit(limit), detail)
 	}
 	_ = e.repo.AppendRunEvent(run.ID, domain.RunEventLaunchFailed, message, state)
-	if state != domain.RunRecoverySandboxNotReady {
-		return false
-	}
-	ec := run.ExecutionContext
-	if ec.ExecutionPool != domain.ExecutionPoolProjectAuto || ec.WorkflowRunnerPinned || run.IsWorkspace() {
-		return false
-	}
-	requeued, err := e.repo.RequeueAutoRunAfterLaunchFailure(run.ID, runnerID, nodeID, attempt, detail, time.Now().UTC())
-	if err != nil {
-		log.Printf("requeue after launch failure: %v", err)
-	}
-	if err != nil || !requeued {
-		return false
-	}
-	// The requeue rolled every pristine in-flight node back to pending, so
-	// their runner tasks on the failed machine no longer own work: stop them
-	// (queued tasks terminally, live ones via the durable cancel signal) so
-	// the rebound attempt re-dispatches fresh tasks instead of racing the
-	// leftovers.
-	if err := e.cancelRunnerTasksForRun(run.ID); err != nil {
-		log.Printf("cancel runner tasks after requeue %s: %v", run.ID, err)
-	}
-	e.publish(run.ID)
-	e.PromoteQueuedRunsAsync()
-	return true
+	return false
 }
 
 func occupancyLimit(limit int) string {

@@ -220,6 +220,16 @@ func (s *msbSandbox) ensureStarted(ctx context.Context) error {
 		"--security", "restricted", "--deployment-profile", "multi-tenant",
 		"--mount-dir", s.workspace + ":/workspace", "-w", "/workspace",
 		"--tmpfs", msbSecretsMount}
+	// Conversation sandboxes mount the durable conversation state 1:1 at its
+	// host path (like the Docker driver's guard mounts): HOME=<root>/home and
+	// cwd=<root>/ws must resolve inside the VM, and <root>/ws holds the run
+	// workspace content the CLI operates on.
+	if root := strings.TrimSpace(s.requirements.ConversationRoot); root != "" {
+		args = append(args,
+			"--mount-dir", filepath.Join(root, "home")+":"+filepath.Join(root, "home"),
+			"--mount-dir", filepath.Join(root, "tmp")+":"+filepath.Join(root, "tmp"),
+			"--mount-dir", s.workspace+":"+filepath.Join(root, "ws"))
+	}
 	if s.profile.NetworkDisabled {
 		args = append(args, "--no-net")
 	}
@@ -319,6 +329,34 @@ func (s *msbSandbox) removeManagedInstance(ctx context.Context, binary string) e
 		errs = append(errs, fmt.Errorf("msb rm %s: %w: %s", s.name, err, strings.TrimSpace(string(output))))
 	}
 	return errors.Join(errs...)
+}
+
+// msbGuestWorkspacePath maps a host path under the mounted workspace to its
+// in-VM /workspace path; paths outside the workspace return "".
+func msbGuestWorkspacePath(workspace, path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	workspaceAbs, err := filepath.Abs(workspace)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(workspaceAbs, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	return "/workspace/" + filepath.ToSlash(rel)
+}
+
+// msbWorkspaceGitToolsHostDir is the in-workspace staging directory for the
+// Microsandbox Git helper distribution (visible in the VM through /workspace).
+func msbWorkspaceGitToolsHostDir(workspace string) (string, error) {
+	host, err := EnsureControlDirectory(workspace, "runtime", "git-tools")
+	if err != nil {
+		return "", fmt.Errorf("create git tools dir: %w", err)
+	}
+	return host, nil
 }
 
 func msbCPUs(hostLimitMillicores, profileMillicores int64) int64 {
@@ -428,6 +466,12 @@ func hostMemoryHeadroom(requestedMiB int64) (available, requested int64) {
 }
 
 func (s *msbSandbox) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
+	if command.NetworkIsolated {
+		// Fail closed like the local/process drivers: the VM either has normal
+		// network or none (`--no-net` is a profile decision, not a per-command
+		// one), so a network-isolated command can never be honored here.
+		return "", fmt.Errorf("%w: 网络隔离命令执行需要非特权 Docker 沙箱", ErrProcessNotStarted)
+	}
 	if err := s.ensureStarted(ctx); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrProcessNotStarted, err)
 	}
@@ -444,7 +488,8 @@ func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink Eve
 		return "", err
 	}
 	args := []string{"exec", s.name, "--no-tty"}
-	if workdir := s.guestWorkdir(command.WorkingDir); workdir != "" {
+	workdir := s.guestWorkdir(command.WorkingDir)
+	if workdir != "" {
 		args = append(args, "-w", workdir)
 	} else {
 		args = append(args, "-w", "/workspace")
@@ -462,7 +507,9 @@ func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink Eve
 		}
 		args = append(args, "-e", environment)
 	}
-	argv := dockerWorkspaceExecArgv(command.Argv)
+	// cd matches the -w above (never the hardcoded /workspace of the Docker
+	// wrapper), so a WorkingDir under a workspace subdirectory actually applies.
+	argv := msbExecArgv(workdir, command.Argv)
 	if command.OwnProcessGroup && s.guestSuperviseSupported(ctx, binary) {
 		// The task cancel/timeout kills the host `msb exec` client; the
 		// subreaper supervisor inside the VM owns the CLI and its spawned
@@ -495,32 +542,71 @@ func (s *msbSandbox) execOnce(ctx context.Context, command CommandSpec, sink Eve
 	return runCommand(cmd, sink, command)
 }
 
+// msbExecLaunch is the workspace launch preamble for msb exec commands: the
+// same helper PATH, Git bins and runtime CLI handling as Docker's
+// dockerMCPCallLaunch, minus the hardcoded `cd /workspace` (the cd target is
+// the per-command guest workdir passed to msbExecArgv).
+var msbExecLaunch = strings.TrimPrefix(dockerMCPCallLaunch, "cd /workspace || exit\n")
+
+// msbExecArgv wraps argv so the command actually runs in guestWorkdir and the
+// workspace helper bin is on PATH. An empty guestWorkdir keeps the VM default
+// (-w /workspace) without a cd.
+func msbExecArgv(guestWorkdir string, argv []string) []string {
+	launch := ""
+	if guestWorkdir != "" {
+		launch = "cd " + shellSingleQuote(guestWorkdir) + " || exit\n"
+	}
+	launch += msbExecLaunch
+	if len(argv) == 0 {
+		return []string{"sh", "-lc", launch + "pwd"}
+	}
+	return append([]string{"sh", "-lc", launch + `exec "$0" "$@"`}, dropShellLoginFlag(argv)...)
+}
+
 // guestSuperviseSupported reports once per instance whether the VM can run
 // the python3 subreaper supervisor (same requirement as the Docker driver).
+// A transient probe failure (context timeout/cancel) is not cached: the next
+// command re-probes instead of permanently downgrading the whole sandbox.
 func (s *msbSandbox) guestSuperviseSupported(ctx context.Context, binary string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.superviseKnown {
 		return s.superviseGuest
 	}
-	s.superviseKnown = true
 	probe := exec.CommandContext(ctx, binary, "exec", s.name, "--no-tty", "--", "python3", "-c", "import ctypes")
-	s.superviseGuest = probe.Run() == nil
+	err := probe.Run()
+	switch {
+	case err == nil:
+		s.superviseKnown, s.superviseGuest = true, true
+	case ctx != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil):
+		// Transient: leave superviseKnown false so a later command re-probes.
+	default:
+		s.superviseKnown, s.superviseGuest = true, false
+	}
 	return s.superviseGuest
 }
 
-// guestWorkdir translates a host workspace path into the in-VM mount. Paths
-// outside the workspace keep the default /workspace.
+// guestWorkdir translates a host path into the in-VM mount layout: paths under
+// the conversation root exist in the guest at their host path (mounted 1:1 by
+// ensureStarted), paths under the workspace map to /workspace/<rel>, and
+// anything else keeps the default /workspace.
 func (s *msbSandbox) guestWorkdir(workingDir string) string {
 	workingDir = strings.TrimSpace(workingDir)
 	if workingDir == "" {
 		return ""
 	}
-	workspaceAbs, err := filepath.Abs(s.workspace)
+	dirAbs, err := filepath.Abs(workingDir)
 	if err != nil {
 		return "/workspace"
 	}
-	dirAbs, err := filepath.Abs(workingDir)
+	if root := strings.TrimSpace(s.requirements.ConversationRoot); root != "" {
+		if rootAbs, err := filepath.Abs(root); err == nil {
+			if rel, err := filepath.Rel(rootAbs, dirAbs); err == nil && rel != ".." && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(dirAbs)
+			}
+		}
+	}
+	workspaceAbs, err := filepath.Abs(s.workspace)
 	if err != nil {
 		return "/workspace"
 	}
@@ -565,8 +651,11 @@ func msbSecretsArgv(guestFile string, argv []string) []string {
 // outside the mounted workspace and copies it into the instance's private
 // tmpfs, returning the guest path. The host copy lives in a private temp
 // directory (not the workspace): the workspace is mounted into the VM, so a
-// workspace copy would be readable from inside the guest. cleanup removes
-// both copies even when the copy step never ran.
+// workspace copy would be readable from inside the guest. The normal path
+// removes the guest copy inside the VM (msbSecretsLaunch) right after sourcing
+// it; cleanup removes the host copies plus one best-effort guest rm so a host
+// disconnect that kills the VM-side launcher before its `rm` leaves no
+// plaintext credentials in the shared tmpfs.
 // Exec on a shared sandbox may run concurrently (parallel branches), so the
 // guest file name carries a fresh random suffix per call: a fixed name would
 // let two racing execs overwrite or delete each other's secret file inside
@@ -596,6 +685,11 @@ func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv 
 	cleanup := func() {
 		_ = os.Remove(hostFile)
 		_ = os.Remove(hostDir)
+		// Best-effort guest rm on an independent context: the caller's ctx may
+		// already be cancelled exactly when this cleanup matters most.
+		rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(rmCtx, binary, "exec", s.name, "--no-tty", "--", "rm", "-f", guestPath).Run()
 	}
 	if err := os.WriteFile(hostFile, []byte(builder.String()), 0o600); err != nil {
 		cleanup()
@@ -611,9 +705,35 @@ func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv 
 	return guestPath, cleanup, nil
 }
 
-func (s *msbSandbox) Recreate(ctx context.Context) error { return nil }
+// Recreate drops the running VM so the next Exec recreates it with the
+// current mount configuration (used when a conversation root is attached,
+// mirroring the Docker driver's mount-rebuild recreate).
+func (s *msbSandbox) Recreate(ctx context.Context) error { return s.Close(ctx) }
 
 func (s *msbSandbox) BindWorkspace(ctx context.Context) error { return nil }
+
+// configureConversationRoot attaches a conversation state root to this VM.
+// The mount set is fixed at `msb create` time, so a changed root recreates the
+// VM; an unchanged root (including the requirements-carried root of a sandbox
+// opened directly with ConversationRoot) is a no-op.
+func (s *msbSandbox) configureConversationRoot(ctx context.Context, root string) error {
+	if err := os.MkdirAll(filepath.Join(root, "home"), 0700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0700); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	unchanged := strings.TrimSpace(s.requirements.ConversationRoot) == strings.TrimSpace(root)
+	if !unchanged {
+		s.requirements.ConversationRoot = root
+	}
+	s.mu.Unlock()
+	if unchanged {
+		return nil
+	}
+	return s.Recreate(ctx)
+}
 
 // msbSecretKeyValid accepts only identifiers a sourced sh file can export.
 func msbSecretKeyValid(key string) bool {

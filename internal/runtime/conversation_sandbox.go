@@ -29,10 +29,13 @@ func ConfigureConversationSandbox(ctx context.Context, sandbox Sandbox, root str
 	if p, ok := unwrapSandbox(sandbox).(*processSandbox); ok {
 		return configureProcessConversationSandbox(p, root)
 	}
-	if _, ok := unwrapSandbox(sandbox).(*msbSandbox); ok {
-		// The conversation HOME lives inside the workspace the VM already
-		// mounts at /workspace; no mount rebuild or recreation is possible or
-		// needed for Microsandbox sandboxes.
+	if s, ok := unwrapSandbox(sandbox).(*msbSandbox); ok {
+		// The Microsandbox VM mounts the conversation state 1:1 (home/tmp) plus
+		// the run workspace at <root>/ws. Attaching a different root than the
+		// sandbox was created with requires a recreate so the mounts apply.
+		if err = s.configureConversationRoot(ctx, root); err != nil {
+			return err
+		}
 		return nil
 	}
 	s, ok := unwrapSandbox(sandbox).(*dockerSandbox)

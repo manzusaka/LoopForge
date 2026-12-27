@@ -224,17 +224,25 @@ function runnerMicrosandboxHTML(r){
   const msbState=runnerMicrosandboxState(r);
   const report=r.microsandboxReadiness;
   const problems=r.microsandboxProblems!=null?r.microsandboxProblems:(report?((report.checks||[]).filter(c=>c.status==='failed'||c.status==='timeout').length):0);
-  const summary=msbState==='not_ready'&&problems>0?lfT(`Microsandbox 未就绪 · ${problems} 项问题`,`Microsandbox not ready · ${problems} problem${problems===1?'':'s'}`):'';
+  const checking=msbState==='checking'||!!r.microsandboxChecking||runnerMicrosandboxRefreshPending.has(r.id);
+  const offline=r.status==='offline';
+  // SPEC §5.1: 检测中、状态过期、机器离线须可辨识，不得沿用历史就绪标识
+  // 误导用户——离线或检测中时既不渲染「已就绪」徽标也不加 is-ready。
+  const showReady=msbState==='ready'&&!offline&&!checking;
   const checkedAt=report?.checkedAt?`<small>${escapeHTML(runnerLastSeen(report.checkedAt))}</small>`:'';
-  const offline=r.status==='offline'?`<span class="hui-badge" data-tone="warn" data-size="sm"><span class="hui-badge-label">${lfT('机器离线','Machine offline')}</span></span>`:'';
-  const checking=r.microsandboxChecking||runnerMicrosandboxRefreshPending.has(r.id)?`<span class="hui-badge" data-tone="info" data-size="sm"><span class="hui-badge-label">${lfT('检测中','Checking')}</span></span>`:'';
   const minVersion=r.minMicrosandboxRunnerVersion||state.minMicrosandboxRunnerVersion;
   const versionOK=!minVersion||runnerVersionAtLeast(r.runnerVersion,minVersion);
   const canRefresh=r.canRefreshMicrosandbox&&r.status==='online'&&versionOK&&!runnerMicrosandboxRefreshPending.has(r.id);
   const rows=(report?.checks||[]).map(c=>`<li class="msb-check-row"><span class="msb-check-name">${escapeHTML(runnerMicrosandboxCheckTitle(c.key))}</span>${runnerMicrosandboxCheckStatusHTML(c)}${c.fix?`<small class="msb-check-fix">${escapeHTML(c.fix)}</small>`:''}</li>`).join('');
-  const details=rows?`<details class="msb-checks"><summary>${lfT('检查项与修复建议','Checks and fixes')}</summary><ul>${rows}</ul></details>`:'';
-  return `<div class="runner-msb${msbState==='ready'?' is-ready':''}">
-    <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${runnerMicrosandboxBadgeHTML(msbState)}${summary?`<span class="msb-summary">${escapeHTML(summary)}</span>`:''}${checkedAt}${offline}${checking}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
+  const summary=msbState==='not_ready'&&problems>0?lfT(`Microsandbox 未就绪 · ${problems} 项问题`,`Microsandbox not ready · ${problems} problem${problems===1?'':'s'}`):'';
+  const offlineBadge=offline?`<span class="hui-badge" data-tone="warn" data-size="sm"><span class="hui-badge-label">${lfT('机器离线','Machine offline')}</span></span>`:'';
+  const staleReady=offline&&msbState==='ready'?`<small class="msb-summary">${lfT('上次检测通过 · 机器离线','Last check passed · machine offline')}</small>`:'';
+  const badge=checking&&!offline?runnerMicrosandboxBadgeHTML('checking'):offline?offlineBadge:runnerMicrosandboxBadgeHTML(msbState);
+  // 未就绪摘要本身即展开入口（SPEC §5.1「点击展开所有已检测问题」），不再
+  // 另设一行「检查项与修复建议」；无摘要时保留原入口文案。
+  const details=rows?`<details class="msb-checks"><summary>${escapeHTML(summary||lfT('检查项与修复建议','Checks and fixes'))}</summary><ul>${rows}</ul></details>`:'';
+  return `<div class="runner-msb${showReady?' is-ready':''}">
+    <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${badge}${staleReady}${checkedAt}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
     ${details}
   </div>`;
 }

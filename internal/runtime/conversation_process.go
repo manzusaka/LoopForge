@@ -630,7 +630,7 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 				return ConversationProcessResult{}, &ConversationWorkspaceSetupError{Cause: err}
 			}
 		}
-		if profile.Driver != domain.SandboxDriverDocker && profile.Driver != domain.SandboxDriverBwrap && profile.Driver != domain.SandboxDriverSeatbelt {
+		if !domain.ConversationSandboxDriver(profile.Driver) {
 			return ConversationProcessResult{}, &ConversationWorkspaceSetupError{Cause: errors.New("对话工作区只支持 Docker 或 native 沙箱")}
 		}
 		resolved := *spec

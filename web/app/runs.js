@@ -71,7 +71,12 @@ function mergeLiveRun(id,incoming,payload){
       recoveryState:n.recoveryState||(n.status===prev.status?priorResult.recoveryState:undefined),
       failureKind:n.recoveryState?n.failureKind:n.failureKind||(!n.error||n.error===prev.error?priorResult.failureKind:undefined),feedback:n.feedback||prev.feedback};
   }
-  return {...(old||{}),...incoming,pauseRequested:Boolean(incoming.pauseRequested),cancelRequested:Boolean(incoming.cancelRequested),workflowSnapshot:(old?.workflowSnapshot?.id?old.workflowSnapshot:incoming.workflowSnapshot),telemetry,nodes};
+  // The SSE frame serializes admission events as "events":null when the run
+  // carries none; never let that null overwrite the REST payload's events
+  // (queue reason, launch-failure and rebind banners would vanish on the
+  // first live frame).
+  const incomingEvents=Array.isArray(incoming.events)?incoming.events:Array.isArray(old?.events)?old.events:[];
+  return {...(old||{}),...incoming,events:incomingEvents,pauseRequested:Boolean(incoming.pauseRequested),cancelRequested:Boolean(incoming.cancelRequested),workflowSnapshot:(old?.workflowSnapshot?.id?old.workflowSnapshot:incoming.workflowSnapshot),telemetry,nodes};
 }
 function applyRunPayload(run,{list=true}={}){
   if(typeof syncChildRunCache==='function')syncChildRunCache(run);
@@ -502,7 +507,15 @@ function runFailurePhase(r){
   // settling when the failure is the only thing left open.
   return steps.some(node=>['running','pending_input','waiting_approval'].includes(node?.status))?'parallel':'settling';
 }
-function runControlSignature(r){return `${r?.status||''}:${Boolean(r?.pauseRequested)}:${Boolean(r?.cancelRequested)}:${r?.admissionState||''}:${runFailurePhase(r)}:${runAwaitsConfirmation(r)}:${runHasFailedStep(r)}`}
+function runControlSignature(r){return `${r?.status||''}:${Boolean(r?.pauseRequested)}:${Boolean(r?.cancelRequested)}:${r?.admissionState||''}:${runFailurePhase(r)}:${runAwaitsConfirmation(r)}:${runHasFailedStep(r)}:${runBannerEventsSignature(r)}`}
+// The queue/launch-failure/rebind banners read the latest admission events; a
+// changed event must re-render the detail instead of being patched over.
+function runBannerEventsSignature(r){
+  const events=r?.events||[];
+  return ['run.queued','run.launch_failed','execution.unbound','run.failed']
+    .map(type=>{const event=runLatestEvent(events,type);return event?`${type}:${event.id||event.timestamp||''}`:''})
+    .join('|');
+}
 // Cancelling a running run is asynchronous: right after the request the run is
 // still running with cancelRequested set until its active steps have stopped.
 function runCancelToast(run){if(normalizeRunStatus(run?.status)==='cancelled')return run.admissionState==='unstarted'?'已取消排队':'运行已取消';return run?.cancelRequested?'正在取消运行，正在终止执行中的节点':`当前状态：${runDisplayStatus(run)}`}
@@ -3384,15 +3397,23 @@ function renderRunDetail(r){
   if(launchFailed)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',launchFailed);
   const failReason=(!launchFailed&&r.status==='failed')
     ?(r.events||[]).findLast(event=>event.type==='run.failed')?.message:'';
+  // The rebind banner survives promotion out of the queue: a run that lost its
+  // machine to a failed pre-launch recheck keeps the explanation while it runs
+  // or waits on the replacement machine. Inserted before the mutually
+  // exclusive recovery chain below.
+  const unbound=runUnboundCalloutHTML(r);
+  if(unbound&&['queued','running','waiting'].includes(r.status))host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',unbound);
   if(r.status==='queued'){
     host.querySelector('[data-cancel-run]')?.replaceChildren(document.createTextNode('取消排队'));
-    const unbound=runUnboundCalloutHTML(r);
-    if(unbound)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',unbound);
     host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',queuedRunCalloutHTML(r));
-  }else if(failReason&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode){
-    // Only runs that actually waited in an admission queue may claim the
-    // "queued machine wait" title; a run that failed on its second node
-    // never queued and needs a neutral headline.
+  }else if(failReason&&!runHasFailedStep(r)){
+    // Admission/queue failures keep every node pending and carry only the
+    // run.failed event (pinned Microsandbox queue timeouts and dependency
+    // failures included — SPEC §4.2/§5.2). A run with a real failed step
+    // keeps its node recovery panel instead of this banner. Only runs that
+    // actually waited in an admission queue may claim the "queued machine
+    // wait" title; a run that failed on its second node never queued and
+    // needs a neutral headline.
     const queued=!!r.queueEnteredAt||(r.events||[]).some(event=>event.type==='run.queued');
     const elastic=queued&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
     const title=!queued?lfT('运行失败','Run failed'):elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
@@ -4360,11 +4381,24 @@ function queuedRunCalloutHTML(r){
 
 // runLaunchFailureCalloutHTML renders the latest launch-failure banner: a
 // physical resource shortage stops the run outright, a pre-launch recheck
-// failure on a pinned machine needs a repair-then-retry.
+// failure on a pinned machine needs a repair-then-retry. A launch failure that
+// predates the run's terminal run.failed event is stale (the run rebounded to
+// another machine and failed there for a normal reason) and must not suppress
+// the real failure reason, so it is skipped.
+function runEventTime(event){
+  const t=Date.parse(event?.timestamp||'');
+  return Number.isFinite(t)?t:0;
+}
+function runLatestEvent(events,type){
+  return events.findLast?.(event=>event.type===type)
+    ||[...events].reverse().find(event=>event.type===type);
+}
 function runLaunchFailureCalloutHTML(r){
-  const event=(r.events||[]).findLast?.(event=>event.type==='run.launch_failed')
-    ||[...(r.events||[])].reverse().find(event=>event.type==='run.launch_failed');
+  const events=r.events||[];
+  const event=runLatestEvent(events,'run.launch_failed');
   if(!event)return '';
+  const failed=runLatestEvent(events,'run.failed');
+  if(failed&&runEventTime(failed)>runEventTime(event))return '';
   const resource=event.code==='sandbox_resources_exhausted';
   return `<div class="approval-callout launch-failed-callout"><b>${resource?lfT('宿主机物理资源不足，已直接停止','Host out of resources; the run stopped'):lfT('Microsandbox 启动前复检未通过','Microsandbox pre-launch recheck failed')}</b><p>${escapeHTML(event.message)}</p></div>`;
 }

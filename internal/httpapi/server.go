@@ -120,6 +120,16 @@ func (b *Background) gate() <-chan struct{} {
 	return b.recoveryGate
 }
 
+// serverLifecycleContext is the background lifecycle context when the server
+// was constructed with one; plain New() builds have no shutdown context and
+// keep a process-lifetime context.
+func serverLifecycleContext(bg *Background) context.Context {
+	if bg != nil && bg.sopDetectionContext != nil {
+		return bg.sopDetectionContext
+	}
+	return context.Background()
+}
+
 // NewWithNotificationsAndBackground ties autonomous group follow-ups to the
 // caller's shutdown context. The returned stop function cancels and joins them.
 // Cancelling ctx stops claiming; running work is only cancelled by Stop.
@@ -220,7 +230,10 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	// loop as a Runner when it executes locally, so platform admission reads
 	// a structured report instead of a cached boolean probe.
 	if api.engine != nil && api.engine.LocalExecutionEnabled() {
-		runtime.StartMicrosandboxReadinessLoop(context.Background(), nil)
+		// Tie the loop to the server's lifecycle context so repeated server
+		// construction (tests, multi-instance) cannot accumulate independent
+		// loop drivers for the singleton detector.
+		runtime.StartMicrosandboxReadinessLoop(serverLifecycleContext(bg), nil)
 	}
 	runAfterGate(bg.gate(), api.evolution.startReplayMonitor)
 	if bg != nil && bg.sopDetectionContext != nil {

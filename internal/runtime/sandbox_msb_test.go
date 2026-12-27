@@ -31,7 +31,9 @@ case "$1" in
       list) [ "$MSB_LIST_FAIL" = "1" ] && { echo "catalog ancestor / permits path substitution" >&2; exit 1; } ;;
     esac ;;
   create) [ "$MSB_CREATE_FAIL" = "1" ] && { echo "$MSB_CREATE_STDERR" >&2; exit 1; } ;;
-  exec) [ "$MSB_EXEC_FAIL" = "1" ] && { echo "exec failed" >&2; exit 1; } ;;
+  exec) [ "$MSB_EXEC_FAIL" = "1" ] && { echo "exec failed" >&2; exit 1; }
+     [ -n "$MSB_GUEST_CLI" ] && echo "$MSB_GUEST_CLI"
+     ;;
 esac
 exit 0
 `
@@ -193,7 +195,6 @@ func TestMSBSandboxCreatePublishesNoHostPorts(t *testing.T) {
 		t.Fatalf("create must keep the multi-tenant deployment profile: %s", joined)
 	}
 }
-
 
 func TestMSBSecretsNeverAppearInArgv(t *testing.T) {
 	log := installFakeMSB(t)
@@ -558,4 +559,199 @@ func mustMSBBinary(t *testing.T) string {
 		t.Fatalf("fake msb binary: %v", err)
 	}
 	return binary
+}
+
+// R6-M-8: a network-isolated command (evolution replay gates) must fail
+// closed on the Microsandbox driver exactly like the local/process drivers:
+// the VM either has full network or none, so silently running the command
+// with the VM's normal network would break the isolation contract.
+func TestMSBExecRejectsNetworkIsolatedCommand(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"sh", "-c", "curl example.invalid"}, NetworkIsolated: true}, nil)
+	if err == nil {
+		t.Fatal("network-isolated commands must fail closed on the Microsandbox driver")
+	}
+	if !strings.Contains(err.Error(), "网络隔离命令执行需要非特权 Docker 沙箱") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !errors.Is(err, ErrProcessNotStarted) {
+		t.Fatalf("error must be a process-not-started failure: %v", err)
+	}
+	if lines := msbLogLines(t, log); len(lines) != 0 {
+		t.Fatalf("a rejected command must not create any VM, got %v", lines)
+	}
+}
+
+// R6-M-4: the exec wrapper must cd to the per-command guest workdir instead
+// of the hardcoded /workspace, so -w and the actual cwd agree for WorkingDir
+// paths under workspace subdirectories.
+func TestMSBExecWorkdirWrapperMatchesGuestPath(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	workspace := t.TempDir()
+	sub := filepath.Join(workspace, "subrepo")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", workspace, profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}, WorkingDir: sub}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var execLine string
+	for _, line := range msbLogLines(t, log) {
+		// The exec argv embeds a multi-line launch script; only the invocation
+		// head identifies the actual msb exec call.
+		if strings.HasPrefix(line, "exec agentflow-msb-") {
+			execLine = line
+		}
+	}
+	if !strings.Contains(execLine, "-w /workspace/subrepo") {
+		t.Fatalf("exec must set -w to the guest workdir: %s", execLine)
+	}
+	if !strings.Contains(execLine, "cd '/workspace/subrepo' || exit") {
+		t.Fatalf("the wrapper cd must match -w instead of the hardcoded /workspace: %s", execLine)
+	}
+	// The default workspace cwd keeps the plain /workspace mapping.
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}, WorkingDir: workspace}, nil); err != nil {
+		t.Fatal(err)
+	}
+	execLine = ""
+	for _, line := range msbLogLines(t, log) {
+		if strings.HasPrefix(line, "exec agentflow-msb-") {
+			execLine = line
+		}
+	}
+	if !strings.Contains(execLine, "-w /workspace") || !strings.Contains(execLine, "cd '/workspace' || exit") {
+		t.Fatalf("workspace-root workdir must map to /workspace: %s", execLine)
+	}
+}
+
+// R6-H-1 support: a conversation root changes the VM's mount set, so the
+// create argv carries the durable conversation state 1:1 (home/tmp) plus the
+// run workspace at <root>/ws; attaching a different root recreates the VM.
+func TestMSBConversationRootMountsOnCreateAndRecreatesOnChange(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	workspace := t.TempDir()
+	root := t.TempDir()
+	for _, dir := range []string{"home", "tmp", "ws"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "conv-1", workspace, profile,
+		SandboxRequirements{ConversationRoot: root}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfigureConversationSandbox(context.Background(), sandbox, root); err != nil {
+		t.Fatalf("re-attaching the same conversation root must be a no-op: %v", err)
+	}
+	if _, err := sandbox.Exec(context.Background(), CommandSpec{Argv: []string{"pwd"}, WorkingDir: filepath.Join(root, "ws")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var createLine, execLine string
+	for _, line := range msbLogLines(t, log) {
+		if strings.HasPrefix(line, "create ") {
+			createLine = line
+		}
+		if strings.HasPrefix(line, "exec agentflow-msb-") {
+			execLine = line
+		}
+	}
+	for _, mount := range []string{
+		"--mount-dir " + filepath.Join(root, "home") + ":" + filepath.Join(root, "home"),
+		"--mount-dir " + filepath.Join(root, "tmp") + ":" + filepath.Join(root, "tmp"),
+		"--mount-dir " + workspace + ":" + filepath.Join(root, "ws"),
+	} {
+		if !strings.Contains(createLine, mount) {
+			t.Fatalf("create must carry conversation mount %q: %s", mount, createLine)
+		}
+	}
+	// The conversation cwd resolves at its host path inside the VM (1:1 mount).
+	if !strings.Contains(execLine, "-w "+filepath.ToSlash(filepath.Join(root, "ws"))) {
+		t.Fatalf("conversation cwd must use the mounted conversation path: %s", execLine)
+	}
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "home"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfigureConversationSandbox(context.Background(), sandbox, other); err != nil {
+		t.Fatalf("attaching a different conversation root must recreate: %v", err)
+	}
+	joined := strings.Join(msbLogLines(t, log), "\n")
+	if !strings.Contains(joined, "stop agentflow-msb-conv-1") || !strings.Contains(joined, "rm agentflow-msb-conv-1") {
+		t.Fatalf("a changed conversation root must recreate the VM: %s", joined)
+	}
+}
+
+// R6-L-1: the secrets cleanup must also remove the guest tmpfs copy so a host
+// disconnect that kills the VM-side launcher cannot leave plaintext
+// credentials in the shared tmpfs.
+func TestMSBStageSecretsCleanupRemovesGuestCopy(t *testing.T) {
+	log := installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := CommandSpec{Argv: []string{"claude", "--print"}}
+	command.projectCredentialEnv = map[string]string{"ANTHROPIC_API_KEY": "secret"}
+	command.credentialEnvKeys = []string{"ANTHROPIC_API_KEY"}
+	if _, err := sandbox.Exec(context.Background(), command, nil); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(msbLogLines(t, log), "\n")
+	if !strings.Contains(joined, "-- rm -f "+msbSecretsMount+"/secrets-") {
+		t.Fatalf("cleanup must best-effort remove the guest secret copy: %s", joined)
+	}
+}
+
+// R6-L-6: a transient probe failure (cancelled context) must not permanently
+// cache "supervisor unsupported" for the whole sandbox lifetime.
+func TestMSBSuperviseProbeTransientFailureIsNotCached(t *testing.T) {
+	installFakeMSB(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msb := sandbox.(*msbSandbox)
+	msb.msbBin = "msb"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := msb.binary(); err != nil {
+		t.Fatal(err)
+	}
+	if msb.guestSuperviseSupported(ctx, "msb") {
+		t.Fatal("a cancelled probe must not report support")
+	}
+	msb.mu.Lock()
+	cached := msb.superviseKnown
+	msb.mu.Unlock()
+	if cached {
+		t.Fatal("a cancelled probe must not be cached as a verdict")
+	}
+	if !msb.guestSuperviseSupported(context.Background(), "msb") {
+		t.Fatal("a successful re-probe must report support")
+	}
+	msb.mu.Lock()
+	cached = msb.superviseKnown && msb.superviseGuest
+	msb.mu.Unlock()
+	if !cached {
+		t.Fatal("a successful probe must be cached")
+	}
 }

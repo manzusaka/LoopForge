@@ -662,17 +662,38 @@ func publicLiveRun(run domain.Run) domain.Run {
 				break
 			}
 		}
-		if run.FailedBeforeAutoAssignment() {
-			for i := len(events) - 1; i >= 0; i-- {
-				if events[i].Type == domain.RunEventFailed {
-					run.Events = append(run.Events, events[i])
-					break
-				}
-			}
+		// Keep the live detail page consistent with the REST RunView payload:
+		// the terminal failure reason, queue reason, launch-failure banner and
+		// rebind banner must survive the first SSE frame instead of being
+		// dropped as events: null.
+		if run.FailedBeforeAutoAssignment() || (run.Status == "failed" && (run.ExecutionContext.ExecutionMode == "" ||
+			run.ExecutionContext.ExecutionPinned || run.ExecutionContext.WorkflowRunnerPinned)) {
+			appendLatestEvent(&run, events, domain.RunEventFailed)
+		}
+		if run.Status == "failed" {
+			appendLatestEvent(&run, events, domain.RunEventLaunchFailed)
+		}
+		if run.Status == "queued" {
+			appendLatestEvent(&run, events, domain.RunEventQueued)
+		}
+		switch run.Status {
+		case "queued", "running", "waiting":
+			appendLatestEvent(&run, events, domain.RunEventExecutionUnbound)
 		}
 	}
 	run.Input = clipRunText(run.Input, 500)
 	return run
+}
+
+// appendLatestEvent appends the newest event of the given type when the
+// snapshot contains one.
+func appendLatestEvent(run *domain.Run, events []domain.RunEvent, eventType string) {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == eventType {
+			run.Events = append(run.Events, events[i])
+			return
+		}
+	}
 }
 
 func parseQueryInt64(r *http.Request, key string) int64 {

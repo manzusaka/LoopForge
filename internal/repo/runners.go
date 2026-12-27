@@ -645,6 +645,9 @@ func (r *RunnersRepo) MarkRunnerOffline(id string, now time.Time) error {
 	}
 	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{
 		"status": domain.RunnerStatusOffline, "updated_at": now,
+		// An in-flight readiness round cannot survive its daemon: keep the
+		// card from showing a lone 检测中 marker for an offline machine.
+		"microsandbox_checking": false,
 	})
 	if res.Error != nil {
 		return res.Error

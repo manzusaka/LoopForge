@@ -148,6 +148,9 @@ func (h *runnersHandlers) runnerMicrosandboxRefresh(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "执行机器返回了无效的检测结果"})
 		return
 	}
+	// Freshness is judged against the server clock (same as heartbeats), so
+	// persist the server receive time instead of the runner's local CheckedAt.
+	report.CheckedAt = time.Now().UTC()
 	if err := h.repo.SaveMicrosandboxReadiness(id, &report, false); err != nil {
 		respond(c, err)
 		return
