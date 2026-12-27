@@ -221,6 +221,122 @@ func (f autoAssignFixture) parkDispatchedNode(runID, nodeID string) {
 	}
 }
 
+// msbParallelWorkflow is a two-branch Microsandbox workflow whose script
+// nodes have no dependency between them, so a real execution dispatches both
+// concurrently and both can be in flight when one launch recheck fails.
+func (f autoAssignFixture) msbParallelWorkflow() domain.WorkflowDefinition {
+	f.t.Helper()
+	profile := domain.SandboxProfile{ID: "msb-parallel-profile", Name: "msb", Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM python:3.12-slim\n"}}
+	if err := f.s.PutSandbox(profile); err != nil {
+		f.t.Fatal(err)
+	}
+	wf := f.wf
+	wf.ID = "msb-parallel-work"
+	wf.AutoSelectSandbox = false
+	wf.SandboxProfileID = profile.ID
+	wf.Nodes = []domain.WorkflowNode{
+		{ID: "work-a", Name: "Work A", Type: "script", Script: "printf a"},
+		{ID: "work-b", Name: "Work B", Type: "script", Script: "printf b"},
+	}
+	f.putWorkflow(wf)
+	return wf
+}
+
+// AC-09 regression (parallel branches): a launch-recheck failure requeues an
+// auto-assigned run with several pristine in-flight nodes by resetting every
+// one of them, not just the dispatched node. Leaving a sibling "running"
+// would strand it after the rebind — the new scheduler converges orphaned
+// running nodes to a misleading failure, turning the rebind into a run
+// failure about one second later.
+func TestAutoAssignRequeueResetsParallelSiblings(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	wf := f.msbParallelWorkflow()
+	readyAt := time.Now().UTC().Add(-time.Minute)
+	first := f.msbMachine("msb-par-broken", 2, readyAt)
+	second := f.msbMachine("msb-par-good", 2, readyAt)
+	f.limit(first.ID, 4)
+	f.limit(second.ID, 4)
+
+	started := f.start(wf.ID, f.ec)
+	bound := f.state(started.ID, "running").ExecutionContext.ExecutionRunnerID
+	brokenID, spareID := first.ID, second.ID
+	if bound == second.ID {
+		brokenID, spareID = second.ID, first.ID
+	} else if bound != first.ID {
+		t.Fatalf("run bound to unexpected machine %s", bound)
+	}
+	// Both parallel branches dispatched to the failing machine: the exact
+	// running/attempt-1 state executeNode writes before creating the VM.
+	f.parkDispatchedNode(started.ID, "work-a")
+	f.parkDispatchedNode(started.ID, "work-b")
+	brokenReport := readyMicrosandboxReport(time.Now().UTC())
+	brokenReport.Checks[3] = domain.MicrosandboxCheck{Key: domain.MicrosandboxCheckRuntime, Status: domain.MicrosandboxCheckFailed, Reason: "msb image list 执行失败"}
+	if err := f.s.RunnerHeartbeat(brokenID, domain.RunnerHeartbeat{
+		Version: domain.RunnerVersionMicrosandbox, Runtimes: first.Runtimes,
+		MicrosandboxReadiness: brokenReport, MicrosandboxAvailable: false,
+	}, time.Now().UTC(), time.Now().UTC().Add(time.Hour)); err != nil {
+		f.t.Fatal(err)
+	}
+	if requeued := f.e.recordMicrosandboxLaunchFailure(f.state(started.ID, "running"), brokenID, "work-a", 1,
+		domain.RunRecoverySandboxNotReady, "msb image list 执行失败"); !requeued {
+		t.Fatal("pristine parallel siblings must requeue together with the dispatched node")
+	}
+	queued := f.state(started.ID, "queued")
+	for _, id := range []string{"work-a", "work-b"} {
+		if nr := queued.Nodes[id]; nr.Status != "pending" || nr.Attempt != 0 {
+			t.Fatalf("sibling %s left in %s/%d: every pristine in-flight node must reset, not only the dispatched one", id, nr.Status, nr.Attempt)
+		}
+	}
+	// The rebound run must present both nodes to the next scheduler instead
+	// of stranding one in "running".
+	f.sweepAt(time.Now().UTC().Add(time.Second))
+	rebound := f.state(started.ID, "running")
+	if rebound.ExecutionContext.ExecutionRunnerID != spareID {
+		t.Fatalf("run rebound to %s, want the other ready candidate %s", rebound.ExecutionContext.ExecutionRunnerID, spareID)
+	}
+	for _, id := range []string{"work-a", "work-b"} {
+		if nr := rebound.Nodes[id]; nr.Status == "running" {
+			t.Fatalf("node %s is still running after the rebind before any new dispatch", id)
+		}
+	}
+}
+
+// AC-09 guard: a parallel sibling that already recorded work blocks the
+// rebind entirely — resetting it would lose state, and requeuing around it
+// would leave the run inconsistent. The run stays running with every node
+// untouched and fails on its node instead.
+func TestAutoAssignRequeueRefusesWorkedSibling(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	wf := f.msbParallelWorkflow()
+	readyAt := time.Now().UTC().Add(-time.Minute)
+	runner := f.msbMachine("msb-par-work", 2, readyAt)
+	f.limit(runner.ID, 4)
+
+	started := f.start(wf.ID, f.ec)
+	bound := f.state(started.ID, "running").ExecutionContext.ExecutionRunnerID
+	f.parkDispatchedNode(started.ID, "work-a")
+	f.parkDispatchedNode(started.ID, "work-b")
+	run := f.state(started.ID, "running")
+	run.Nodes["work-a"].Output = "already did work"
+	if err := f.s.PutRun(run); err != nil {
+		f.t.Fatal(err)
+	}
+	if requeued := f.e.recordMicrosandboxLaunchFailure(f.state(started.ID, "running"), bound, "work-b", 1,
+		domain.RunRecoverySandboxNotReady, "复检失败"); requeued {
+		t.Fatal("a run with a worked sibling must not requeue or rebind")
+	}
+	current := f.state(started.ID, "running")
+	for _, id := range []string{"work-a", "work-b"} {
+		if nr := current.Nodes[id]; nr.Status != "running" || nr.Attempt != 1 {
+			t.Fatalf("node %s changed to %s/%d during a refused requeue", id, nr.Status, nr.Attempt)
+		}
+	}
+	if current.ExecutionContext.ExecutionRunnerID != bound {
+		t.Fatalf("a refused requeue must keep the run bound to %s, got %s", bound, current.ExecutionContext.ExecutionRunnerID)
+	}
+}
+
 // AC-08: an auto-assigned Microsandbox run whose machine fails the pre-launch
 // recheck before any VM started returns to the elastic queue with the failed
 // machine excluded, then binds to another ready candidate.

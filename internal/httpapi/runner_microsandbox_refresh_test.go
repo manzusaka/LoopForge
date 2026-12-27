@@ -35,6 +35,10 @@ func loginAliceCookie(t *testing.T, h http.Handler) string {
 }
 
 func registerOwnedMicrosandboxRunner(t *testing.T, h http.Handler, userAuth map[string]string) (runnerID, session string) {
+	return registerOwnedMicrosandboxRunnerWithReadiness(t, h, userAuth, nil)
+}
+
+func registerOwnedMicrosandboxRunnerWithReadiness(t *testing.T, h http.Handler, userAuth map[string]string, readiness map[string]any) (runnerID, session string) {
 	t.Helper()
 	rec := requestWithHeaders(t, h, http.MethodPost, "/api/runners/bind-codes", map[string]any{}, userAuth)
 	if rec.Code != http.StatusOK {
@@ -46,9 +50,13 @@ func registerOwnedMicrosandboxRunner(t *testing.T, h http.Handler, userAuth map[
 	if err := json.Unmarshal(rec.Body.Bytes(), &issued); err != nil || issued.Code == "" {
 		t.Fatalf("bind code response: %s", rec.Body.String())
 	}
-	rec = requestWithHeaders(t, h, http.MethodPost, "/api/runners/register", map[string]any{
+	body := map[string]any{
 		"name": "msb-refresh-mac", "os": "linux", "arch": "amd64", "version": domain.RunnerVersionMicrosandbox, "maxConcurrency": 1,
-	}, map[string]string{"X-Bootstrap-Token": issued.Code})
+	}
+	for key, value := range readiness {
+		body[key] = value
+	}
+	rec = requestWithHeaders(t, h, http.MethodPost, "/api/runners/register", body, map[string]string{"X-Bootstrap-Token": issued.Code})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
 	}
@@ -67,16 +75,15 @@ func registerOwnedMicrosandboxRunner(t *testing.T, h http.Handler, userAuth map[
 
 // L-2 regression: a fresh daemon may register with its latest readiness
 // report; the card reads a real state immediately instead of waiting one
-// heartbeat cycle.
+// heartbeat cycle. The report travels in the register request itself — no
+// heartbeat is sent — so the runnerRegister persistence branch is what this
+// test actually exercises.
 func TestRunnerRegisterPersistsMicrosandboxReadinessReport(t *testing.T) {
 	f := cvBNewHTTPFixture(t)
 	userAuth := map[string]string{"Cookie": authCookieName + "=" + loginAliceCookie(t, f.h)}
-	_, session := registerOwnedMicrosandboxRunner(t, f.h, userAuth)
-	checkedAt := time.Now().UTC().Add(-time.Minute)
-	rec := requestWithHeaders(t, f.h, http.MethodPost, "/api/runners/heartbeat", map[string]any{
-		"version": domain.RunnerVersionMicrosandbox,
+	runnerID, _ := registerOwnedMicrosandboxRunnerWithReadiness(t, f.h, userAuth, map[string]any{
 		"microsandboxReadiness": map[string]any{
-			"startedAt": checkedAt.Add(-time.Second), "checkedAt": checkedAt,
+			"startedAt": time.Now().UTC().Add(-2 * time.Minute), "checkedAt": time.Now().UTC().Add(-time.Minute),
 			"checks": []map[string]any{
 				{"key": domain.MicrosandboxCheckOSArch, "status": domain.MicrosandboxCheckPassed},
 				{"key": domain.MicrosandboxCheckRunnerVersion, "status": domain.MicrosandboxCheckPassed},
@@ -85,9 +92,9 @@ func TestRunnerRegisterPersistsMicrosandboxReadinessReport(t *testing.T) {
 				{"key": domain.MicrosandboxCheckDocker, "status": domain.MicrosandboxCheckPassed},
 			},
 		},
-	}, map[string]string{"Authorization": "Bearer " + session})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("heartbeat: %d %s", rec.Code, rec.Body.String())
+	})
+	if runnerID == "" {
+		t.Fatal("register returned no runner id")
 	}
 	listRec := requestWithHeaders(t, f.h, http.MethodGet, "/api/runners", nil, userAuth)
 	var cards []runnerCardView

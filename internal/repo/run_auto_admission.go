@@ -251,15 +251,17 @@ func (r *RunsRepo) failUnreachablePinnedRuns(eval *AutoAssignEvaluator) error {
 // RequeueAutoRunAfterLaunchFailure re-queues an auto-assigned run whose
 // machine failed the pre-launch readiness recheck before any VM started.
 // nodeID and attempt identify the single in-flight node the engine had just
-// dispatched (executeNode already wrote it as running with attempt ≥ 1); it
-// is reset to its pre-dispatch state inside the same transaction, so the
-// guard matches the real execution state instead of an idealised
-// "everything still pending" snapshot. The run keeps its FIFO position
+// dispatched (executeNode already wrote it as running with attempt ≥ 1);
+// requeueResetInFlightNodes rolls it — and every parallel sibling still in
+// the same pristine dispatched state — back to pre-dispatch pending inside
+// the same transaction, so the whole in-flight attempt set is consistent
+// when the run re-enters the queue. The run keeps its FIFO position
 // (queue_entered_at is preserved), the failed machine is recorded in
 // ExcludedRunnerIDs until a fresh passing report arrives, and an
 // execution.unbound event explains the reassignment.
 // It returns false when the run does not qualify for the rebind and must fail
-// on its node instead.
+// on its node instead: any in-flight node that already recorded work (or the
+// dispatched node itself in a non-pristine state) makes a reset lossy.
 func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID string, attempt int, reason string, now time.Time) (bool, error) {
 	bucket := runnerBucketPrefix + runnerID
 	var requeued bool
@@ -278,7 +280,7 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 			ec.ExecutionRunnerID != runnerID || ec.WorkflowRunnerPinned || run.IsWorkspace() {
 			return nil
 		}
-		if !requeueResetDispatchedNode(tx, runID, nodeID, attempt) {
+		if !requeueResetInFlightNodes(tx, runID, nodeID, attempt) {
 			return nil
 		}
 		if !slices.Contains(ec.ExcludedRunnerIDs, runnerID) {
@@ -329,41 +331,69 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 	return requeued, err
 }
 
-// requeueResetDispatchedNode rolls the one node the engine had just
-// dispatched (status running, the given attempt, no recorded output or error)
-// back to its pre-dispatch pending state, undoing executeNode's attempt
-// increment. It reports false — leaving the node untouched — when the node
-// is not in that exact pristine in-flight state, e.g. because a parallel
-// sibling already produced work: the run then fails on its node instead of
-// silently losing state.
-func requeueResetDispatchedNode(tx *gorm.DB, runID, nodeID string, attempt int) bool {
+// requeueResetInFlightNodes rolls back every pristine in-flight node of the
+// run to its pre-dispatch pending state, undoing executeNode's attempt
+// increment. Parallel branches dispatch concurrently, so a launch-recheck
+// failure can race a whole set of running siblings — resetting only the
+// dispatched node would leave the others "running" in a run whose owner and
+// generation were just cleared, and the next scheduler would converge those
+// orphans to a misleading failure. The dispatched node (nodeID/attempt) must
+// be in the exact pristine in-flight state; every other running node must
+// also be pristine (no recorded output or error). Any non-pristine node
+// makes the reset lossy, so the whole rebind is refused — the run then fails
+// on its node instead of silently losing state — and no row is modified.
+// Nodes waiting on a gate (pending_input) keep their durable state and are
+// left untouched.
+func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) bool {
 	if nodeID == "" || attempt <= 0 {
 		return false
 	}
-	var nodeRow runNodeRow
-	if err := tx.Where("run_id = ? AND node_id = ?", runID, nodeID).Take(&nodeRow).Error; err != nil {
+	var nodeRows []runNodeRow
+	if err := tx.Where("run_id = ?", runID).Find(&nodeRows).Error; err != nil {
 		return false
 	}
-	if nodeRow.Status != "running" || nodeRow.Attempt != attempt {
+	dispatched := false
+	for _, nodeRow := range nodeRows {
+		if nodeRow.Status != "running" {
+			continue
+		}
+		var node domain.NodeRun
+		if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
+			return false
+		}
+		pristine := strings.TrimSpace(node.Output) == "" && strings.TrimSpace(node.Error) == ""
+		if nodeRow.NodeID == nodeID {
+			dispatched = true
+			if nodeRow.Attempt != attempt {
+				return false
+			}
+		}
+		if !pristine || nodeRow.Attempt <= 0 {
+			return false
+		}
+	}
+	if !dispatched {
 		return false
 	}
-	var node domain.NodeRun
-	if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
-		return false
-	}
-	if strings.TrimSpace(node.Output) != "" || strings.TrimSpace(node.Error) != "" {
-		return false
-	}
-	node.Status = "pending"
-	node.Attempt = attempt - 1
-	node.StartedAt = time.Time{}
-	node.Activity = ""
-	node.GateResult = nil
-	node.RouteDecision = nil
-	if err := upsert(tx, "run_nodes", map[string]any{
-		"run_id": runID, "node_id": nodeID, "status": node.Status, "attempt": node.Attempt, "payload": mustJSON(node),
-	}); err != nil {
-		return false
+	for _, nodeRow := range nodeRows {
+		if nodeRow.Status != "running" {
+			continue
+		}
+		var node domain.NodeRun
+		if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
+			return false
+		}
+		node.Status = "pending"
+		node.Attempt = nodeRow.Attempt - 1
+		node.StartedAt = time.Time{}
+		node.Activity = ""
+		node.GateResult = nil
+		node.RouteDecision = nil
+		if err := upsert(tx, "run_nodes", map[string]any{
+			"run_id": runID, "node_id": nodeRow.NodeID, "status": node.Status, "attempt": node.Attempt, "payload": mustJSON(node),
+		}); err != nil {
+			return false
+		}
 	}
 	return true
 }

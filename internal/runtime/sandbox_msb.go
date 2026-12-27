@@ -595,11 +595,17 @@ func (s *msbSandbox) guestWorkdir(workingDir string) string {
 // the first operand after -c to $0, so msb-secret-launch is the script name
 // ($0) and $1 is the secret file. shift then leaves exactly the original
 // command in $@.
+// The launcher fails closed: stageSecrets copies the file successfully before
+// the command runs, so a missing or unreadable file means the secret channel
+// broke (overwritten by a racing exec, tmpfs dropped) — executing the command
+// silently without its credentials would be worse than failing.
 const msbSecretsLaunch = `set -a
-if [ -f "$1" ]; then
-  . "$1"
-  rm -f "$1"
+if [ ! -r "$1" ]; then
+  echo "microsandbox secret file is missing: $1" >&2
+  exit 97
 fi
+. "$1"
+rm -f "$1"
 set +a
 shift
 exec "$@"
@@ -616,6 +622,10 @@ func msbSecretsArgv(guestFile string, argv []string) []string {
 // directory (not the workspace): the workspace is mounted into the VM, so a
 // workspace copy would be readable from inside the guest. cleanup removes
 // both copies even when the copy step never ran.
+// Exec on a shared sandbox may run concurrently (parallel branches), so the
+// guest file name carries a fresh random suffix per call: a fixed name would
+// let two racing execs overwrite or delete each other's secret file inside
+// the shared tmpfs — cross-leaking credentials or dropping them silently.
 func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv map[string]string) (string, func(), error) {
 	keys := make([]string, 0, len(secretEnv))
 	for key := range secretEnv {
@@ -636,7 +646,7 @@ func (s *msbSandbox) stageSecrets(ctx context.Context, binary string, secretEnv 
 	if err != nil {
 		return "", nil, err
 	}
-	hostFile := filepath.Join(hostDir, "secrets.env")
+	hostFile := filepath.Join(hostDir, "secrets-"+cryptorand.Text()+".env")
 	guestPath := msbSecretsMount + "/" + filepath.Base(hostFile)
 	cleanup := func() {
 		_ = os.Remove(hostFile)

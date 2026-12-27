@@ -434,6 +434,14 @@ func (e *Engine) recordMicrosandboxLaunchFailure(run domain.Run, runnerID, nodeI
 	if err != nil || !requeued {
 		return false
 	}
+	// The requeue rolled every pristine in-flight node back to pending, so
+	// their runner tasks on the failed machine no longer own work: stop them
+	// (queued tasks terminally, live ones via the durable cancel signal) so
+	// the rebound attempt re-dispatches fresh tasks instead of racing the
+	// leftovers.
+	if err := e.cancelRunnerTasksForRun(run.ID); err != nil {
+		log.Printf("cancel runner tasks after requeue %s: %v", run.ID, err)
+	}
 	e.publish(run.ID)
 	e.PromoteQueuedRunsAsync()
 	return true

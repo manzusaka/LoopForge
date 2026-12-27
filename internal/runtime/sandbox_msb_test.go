@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -408,4 +409,163 @@ func TestMSBSandboxClosedBeforeStartIsNoop(t *testing.T) {
 	if lines := msbLogLines(t, log); len(lines) != 0 {
 		t.Fatalf("Close before first Exec must not touch the runtime: %v", lines)
 	}
+}
+
+// installFakeMSBCopying writes a fake msb CLI whose `copy` really copies the
+// host file into a simulated guest tmpfs rooted at MSB_GUEST_ROOT, so tests
+// can exercise the staged-secret path end to end (stage → source → rm).
+func installFakeMSBCopying(t *testing.T) (string, string) {
+	t.Helper()
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "msb.log")
+	guestRoot := filepath.Join(t.TempDir(), "guest")
+	script := filepath.Join(bin, "msb")
+	content := `#!/bin/sh
+echo "$@" >> "$MSB_LOG"
+case "$1" in
+  inspect) if [ "$MSB_INSPECT" = "exists" ]; then printf '%s' "$MSB_INSPECT_JSON"; else echo "sandbox not found" >&2; exit 1; fi ;;
+  image)
+    case "$2" in
+      inspect) [ "$MSB_IMAGE" = "preset" ] || { echo "image not found" >&2; exit 1; } ;;
+      list) ;;
+    esac ;;
+  create) ;;
+  copy)
+    src="$2"
+    guest="$MSB_GUEST_ROOT${3#*:}"
+    mkdir -p "$(dirname "$guest")"
+    cat "$src" > "$guest"
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MSB_LOG", log)
+	t.Setenv("MSB_GUEST_ROOT", guestRoot)
+	msbBinary = syncOnceValuePath(script)
+	t.Cleanup(func() { msbBinary = syncOnceValuePath("msb") })
+	return log, guestRoot
+}
+
+// fakeGuestPath maps a guest path reported by stageSecrets onto the simulated
+// tmpfs the copying fake msb maintains.
+func fakeGuestPath(guestRoot, guestPath string) string {
+	return filepath.Join(guestRoot, filepath.FromSlash(strings.TrimPrefix(guestPath, "/")))
+}
+
+// R4 regression: stageSecrets on a shared sandbox must give every concurrent
+// Exec its own guest file. A fixed name would let two racing execs overwrite
+// or delete each other's staged secret file inside the shared tmpfs.
+func TestMSBStageSecretsGuestPathsAreUniquePerExec(t *testing.T) {
+	_, _ = installFakeMSBCopying(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sandbox.(*msbSandbox)
+	ctx := context.Background()
+	pathA, cleanupA, err := s.stageSecrets(ctx, mustMSBBinary(t), map[string]string{"API_KEY": "secretA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupA()
+	pathB, cleanupB, err := s.stageSecrets(ctx, mustMSBBinary(t), map[string]string{"API_KEY": "secretB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupB()
+	if pathA == pathB {
+		t.Fatalf("concurrent execs must not share one guest secret path: %s", pathA)
+	}
+}
+
+// R4 regression: two interleaved Execs carrying different secrets must each
+// source their own staged file — no cross-leak, no silently missing secret.
+// The scripts run against the simulated guest tmpfs of the copying fake msb.
+func TestMSBInterleavedSecretStagesStayIsolated(t *testing.T) {
+	_, guestRoot := installFakeMSBCopying(t)
+	usePassingReadinessLoop(t)
+	profile, dockerfile := testMSBProfile()
+	sandbox, err := createMicrosandbox(context.Background(), "run-1", t.TempDir(), profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sandbox.(*msbSandbox)
+	ctx := context.Background()
+
+	const rounds = 8
+	var wg sync.WaitGroup
+	results := make([]string, rounds)
+	errs := make([]error, rounds)
+	for i := 0; i < rounds; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			secret := fmt.Sprintf("secret-%d", i)
+			guestPath, cleanup, err := s.stageSecrets(ctx, mustMSBBinary(t), map[string]string{"MSB_TEST_SECRET": secret})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer cleanup()
+			outFile := filepath.Join(t.TempDir(), "out")
+			// Inside the VM $1 is the guest path; the fake tmpfs mirrors it.
+			argv := msbSecretsArgv(fakeGuestPath(guestRoot, guestPath), []string{"sh", "-c",
+				`printf '%s' "$MSB_TEST_SECRET" > "` + outFile + `"`})
+			cmd := exec.Command(argv[0], argv[1:]...)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				errs[i] = fmt.Errorf("round %d: %v: %s", i, err, output)
+				return
+			}
+			content, err := os.ReadFile(outFile)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			results[i] = string(content)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < rounds; i++ {
+		if errs[i] != nil {
+			t.Fatalf("round %d failed: %v", i, errs[i])
+		}
+		if want := fmt.Sprintf("secret-%d", i); results[i] != want {
+			t.Fatalf("round %d saw %q, want its own secret %q", i, results[i], want)
+		}
+	}
+}
+
+// The secrets launcher fails closed: when the staged file is missing (broken
+// tmpfs, lost copy), the command must not run silently without credentials.
+func TestMSBSecretsLaunchFailsClosedOnMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	argv := msbSecretsArgv(filepath.Join(dir, "does-not-exist.env"), []string{"sh", "-c", "echo should-not-run"})
+	cmd := exec.Command(argv[0], argv[1:]...)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("a missing secret file must fail the launcher, output: %s", output)
+	}
+	if !strings.Contains(string(output), "secret file is missing") {
+		t.Fatalf("failure must explain the missing secret file: %s", output)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "should-not-run")); err == nil {
+		t.Fatal("the wrapped command must not have executed")
+	}
+}
+
+// mustMSBBinary returns the fake msb path the environment pinned, failing the
+// test when it cannot be resolved.
+func mustMSBBinary(t *testing.T) string {
+	t.Helper()
+	binary, err := msbBinary()
+	if err != nil {
+		t.Fatalf("fake msb binary: %v", err)
+	}
+	return binary
 }
