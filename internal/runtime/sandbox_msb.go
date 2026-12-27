@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,7 +102,6 @@ type msbSandbox struct {
 	superviseKnown bool
 	superviseGuest bool
 	builtImage     string
-	ports          map[int]int
 	// msbBin lets PATH-shim tests pin a fake msb binary.
 	msbBin string
 }
@@ -147,57 +145,12 @@ func (s *msbSandbox) binary() (string, error) {
 	return binary, nil
 }
 
-// Ports returns the published guest -> host loopback port mapping of the
-// running instance. Only isolation verification consumes it today.
-func (s *msbSandbox) Ports() map[int]int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[int]int, len(s.ports))
-	for guest, host := range s.ports {
-		out[guest] = host
-	}
-	return out
-}
-
-// PublishPorts reserves loopback host ports for the given guest ports. It must
-// be called before the first Exec. Concurrent instances with the same guest
-// port always receive different host ports.
-func (s *msbSandbox) PublishPorts(guestPorts []int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.started {
-		return fmt.Errorf("ports can only be published before the Microsandbox VM starts")
-	}
-	guests := append([]int(nil), guestPorts...)
-	sort.Ints(guests)
-	if s.ports == nil {
-		s.ports = map[int]int{}
-	}
-	for _, guest := range guests {
-		if _, exists := s.ports[guest]; exists {
-			continue
-		}
-		host, err := reserveLoopbackPort()
-		if err != nil {
-			return err
-		}
-		s.ports[guest] = host
-	}
-	return nil
-}
-
-func reserveLoopbackPort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, fmt.Errorf("reserve loopback port: %w", err)
-	}
-	host := listener.Addr().(*net.TCPAddr).Port
-	if err := listener.Close(); err != nil {
-		return 0, err
-	}
-	return host, nil
-}
-
+// Ports forwarding is deliberately not implemented for the Microsandbox
+// driver: the platform creates every instance with
+// `--deployment-profile multi-tenant`, where `msb create` does not open host
+// ports for `-p` mappings, and no production caller ever published ports.
+// FR-002's isolation boundary is therefore "each VM runs in its own network
+// namespace and its ports stay inside it" — no host loopback publishing.
 func (s *msbSandbox) Close(ctx context.Context) error {
 	s.mu.Lock()
 	wasStarted, wasCreated := s.started, s.created
@@ -275,14 +228,6 @@ func (s *msbSandbox) ensureStarted(ctx context.Context) error {
 	}
 	if memory := msbMemoryMiB(s.limits.memoryBytes>>20, s.profile.MemoryMiB); memory > 0 {
 		args = append(args, "--memory", strconv.FormatInt(memory, 10)+"M")
-	}
-	guestPorts := make([]int, 0, len(s.ports))
-	for guest := range s.ports {
-		guestPorts = append(guestPorts, guest)
-	}
-	sort.Ints(guestPorts)
-	for _, guest := range guestPorts {
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", s.ports[guest], guest))
 	}
 	for _, environment := range appendEnvironment(nil, s.profile.Environment) {
 		args = append(args, "-e", environment)

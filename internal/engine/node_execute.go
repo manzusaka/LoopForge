@@ -1478,6 +1478,12 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if err != nil && ctx.Err() != nil {
 		return
 	}
+	if errors.Is(err, errRunnerRebound) {
+		// A script/command step or its gate hit the machine's pre-launch
+		// sandbox recheck failure: the run returned to the elastic queue and
+		// promotion rebinds it. Nothing failed here.
+		return
+	}
 	e.attachLoopRetro(runID, node.ID, retroWorkspace, lastIteration, err, failedAction)
 	if err != nil {
 		frozen := e.freezeAvailableArtifacts(runID, effectiveNode, executionAttempt, executionGeneration, sb.Workspace(), outputs, output)

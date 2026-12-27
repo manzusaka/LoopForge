@@ -3377,26 +3377,26 @@ function renderRunDetail(r){
   const attentionId=r.status==='failed'?(r.nodes?.[selected?.id]?.status==='failed'?selected.id:failId):waitId;
   const focusNode=nodes.find(n=>n.id===attentionId)||selected;
   const focusNr=focusNode?(r.nodes?.[focusNode.id]||{}):nr;
+  // Launch-failure banners are top-level callouts: they never replace the
+  // mutually exclusive recovery panels below, so a failed run keeps its
+  // advanced-recovery/approval entry whichever banner applies.
+  const launchFailed=r.status==='failed'?runLaunchFailureCalloutHTML(r):'';
+  if(launchFailed)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',launchFailed);
+  const failReason=(!launchFailed&&r.status==='failed')
+    ?(r.events||[]).findLast(event=>event.type==='run.failed')?.message:'';
   if(r.status==='queued'){
     host.querySelector('[data-cancel-run]')?.replaceChildren(document.createTextNode('取消排队'));
     const unbound=runUnboundCalloutHTML(r);
     if(unbound)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',unbound);
     host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',queuedRunCalloutHTML(r));
-  }else if(r.status==='failed'){
-    const launchFailed=runLaunchFailureCalloutHTML(r);
-    if(launchFailed)host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',launchFailed);
-  }
-  if(r.status==='failed'&&!runLaunchFailureCalloutHTML(r)){
-    const reason=(r.events||[]).findLast(event=>event.type==='run.failed')?.message;
-    if(reason){
-      // Only runs that actually waited in an admission queue may claim the
-      // "queued machine wait" title; a run that failed on its second node
-      // never queued and needs a neutral headline.
-      const queued=!!r.queueEnteredAt||(r.events||[]).some(event=>event.type==='run.queued');
-      const elastic=queued&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
-      const title=!queued?lfT('运行失败','Run failed'):elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
-      host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>${title}</b><p>${escapeHTML(reason)}</p></div>`);
-    }
+  }else if(failReason&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode){
+    // Only runs that actually waited in an admission queue may claim the
+    // "queued machine wait" title; a run that failed on its second node
+    // never queued and needs a neutral headline.
+    const queued=!!r.queueEnteredAt||(r.events||[]).some(event=>event.type==='run.queued');
+    const elastic=queued&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
+    const title=!queued?lfT('运行失败','Run failed'):elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
+    host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>${title}</b><p>${escapeHTML(failReason)}</p></div>`);
   }else if(!nonSOP&&r.pauseRequested){
     const header=host.querySelector('.run-detail-header');header?.insertAdjacentHTML('afterend',canDecideRun(r)?pausedRunPanelHTML(r,{advanced:!issueExecutionBlocked(ctx.issue)}):runReadOnlyHTML(r));
     host.querySelector('.node-inspector .approval-callout')?.remove();
@@ -4340,17 +4340,22 @@ function runExecutionChipHTML(r){
 }
 function queuedRunCalloutHTML(r){
   const ec=r.executionContext||{};
-  // The latest run.queued event (e.g. "等待兼容机器容量（Microsandbox 就绪机器名额已满）")
-  // explains this queue precisely; fall back to the pool-based text.
-  const queued=(r.events||[]).findLast?.(event=>event.type==='run.queued')?.message
+  let queue='平台所有项目共用名额，默认 10 条，平台管理员可调整。';
+  if(ec.executionPool==='project-auto'&&!ec.executionMode)queue='系统会选择兼容且有空余名额的执行机器。';
+  else if(r.concurrencyExempt)queue='此机器的所有共享项目共用本机名额。';
+  // The latest run.queued event names this queue's concrete reason (e.g.
+  // "等待兼容机器容量（Microsandbox 就绪机器名额已满）"); it renders as its own
+  // line so it never glues onto the fixed copy below. Queue reasons are a
+  // fixed set, so each one is a stable translation key.
+  const event=(r.events||[]).findLast?.(event=>event.type==='run.queued')?.message
     ||[...(r.events||[])].reverse().find(event=>event.type==='run.queued')?.message;
-  let queue=queued||'排队原因见下方说明。';
-  if(!queued){
-    if(ec.executionPool==='project-auto'&&!ec.executionMode)queue='系统会选择兼容且有空余名额的执行机器。';
-    else if(r.concurrencyExempt)queue='此机器的所有共享项目共用本机名额。';
-    else queue='平台所有项目共用名额，默认 10 条，平台管理员可调整。';
-  }
-  return `<div class="approval-callout queued-run-callout"><b>排队中，获得运行名额后自动启动</b><p>${escapeHTML(queue)}失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。</p></div>`;
+  const reason=event?`<p>${escapeHTML(lfT(event,{
+    '等待兼容机器容量（Microsandbox 就绪机器名额已满）':'Waiting for compatible machine capacity (every Microsandbox-ready machine slot is in use)',
+    '等待执行机器可用运行名额':'Waiting for a free execution machine slot',
+    '等待项目内可用执行机器名额':'Waiting for a free in-project execution machine slot',
+    '等待平台执行机器可用运行名额':'Waiting for a free platform execution machine slot',
+  }[event]||event))}</p>`:'';
+  return `<div class="approval-callout queued-run-callout"><b>排队中，获得运行名额后自动启动</b>${reason}<p>${queue}失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。</p></div>`;
 }
 
 // runLaunchFailureCalloutHTML renders the latest launch-failure banner: a
@@ -4365,12 +4370,13 @@ function runLaunchFailureCalloutHTML(r){
 }
 
 // runUnboundCalloutHTML renders the machine-reassignment banner of an
-// auto-assigned run whose machine failed the pre-launch recheck.
+// auto-assigned run whose machine failed the pre-launch recheck. The event
+// message already carries the reason, so the body must not repeat the title.
 function runUnboundCalloutHTML(r){
   const event=(r.events||[]).findLast?.(event=>event.type==='execution.unbound')
     ||[...(r.events||[])].reverse().find(event=>event.type==='execution.unbound');
   if(!event)return '';
-  return `<div class="approval-callout unbound-callout"><b>${lfT('已更换执行机器','Execution machine reassigned')}</b><p>${escapeHTML(lfT(`已更换执行机器，原因：${event.message}`,`Machine reassigned: ${event.message}`))}</p></div>`;
+  return `<div class="approval-callout unbound-callout"><b>${lfT('已更换执行机器','Execution machine reassigned')}</b><p>${escapeHTML(event.message)}</p></div>`;
 }
 async function deleteRun(id){
   if(!id)return;

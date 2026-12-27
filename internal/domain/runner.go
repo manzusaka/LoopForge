@@ -551,9 +551,11 @@ func (r *MicrosandboxReadiness) Summary() string {
 		case MicrosandboxCheckPassed, MicrosandboxCheckNotApplicable:
 			continue
 		case MicrosandboxCheckTimeout:
-			parts = append(parts, MicrosandboxCheckTitle(check.Key)+"检测超时")
+			parts = append(parts, MicrosandboxCheckTitle(check.Key)+"：检测超时")
 		default:
-			parts = append(parts, MicrosandboxCheckTitle(check.Key)+cmp.Or(check.Reason, "未通过"))
+			// A colon keeps the check name and its reason readable instead of
+			// concatenating two noun phrases into one run-on sentence.
+			parts = append(parts, MicrosandboxCheckTitle(check.Key)+"："+cmp.Or(check.Reason, "未通过"))
 		}
 	}
 	if len(parts) == 0 {

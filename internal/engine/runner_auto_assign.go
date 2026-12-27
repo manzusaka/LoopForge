@@ -170,6 +170,15 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 		candidates = append(candidates, candidate)
 	}
 	if len(candidates) == 0 {
+		// A Microsandbox LOOP with no online candidate must still summarize
+		// one blocker per machine (offline machines included) under the
+		// structured microsandbox_no_ready_runner contract instead of the
+		// generic no-machine error (SPEC §5.2).
+		if !wf.AutoSelectSandbox && profile.Driver == domain.SandboxDriverMicrosandbox {
+			if err := e.microsandboxNoReadyRunnerError(ec); err != nil {
+				return nil, profile, "", err
+			}
+		}
 		if incompatible != nil {
 			return nil, profile, "", fmt.Errorf("没有在线执行机器可运行此 LOOP：%w", incompatible)
 		}

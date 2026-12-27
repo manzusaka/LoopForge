@@ -162,7 +162,11 @@ func TestMSBSandboxCreateArgvCarriesManagedIdentity(t *testing.T) {
 	}
 }
 
-func TestMSBSandboxPortsAreLoopboundAndDistinct(t *testing.T) {
+// FR-002 isolation boundary: no host port publishing at all. The driver runs
+// `msb create --deployment-profile multi-tenant`, where `-p` mappings never
+// open host ports, so the create argv must not carry any `-p` flag and each
+// VM keeps its ports inside its own network namespace.
+func TestMSBSandboxCreatePublishesNoHostPorts(t *testing.T) {
 	log := installFakeMSB(t)
 	usePassingReadinessLoop(t)
 	profile, dockerfile := testMSBProfile()
@@ -174,14 +178,6 @@ func TestMSBSandboxPortsAreLoopboundAndDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstMSB := first.(*msbSandbox)
-	secondMSB := second.(*msbSandbox)
-	if err := firstMSB.PublishPorts([]int{3000, 5173}); err != nil {
-		t.Fatal(err)
-	}
-	if err := secondMSB.PublishPorts([]int{3000}); err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
 	if _, err := first.Exec(ctx, CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
 		t.Fatal(err)
@@ -189,21 +185,15 @@ func TestMSBSandboxPortsAreLoopboundAndDistinct(t *testing.T) {
 	if _, err := second.Exec(ctx, CommandSpec{Argv: []string{"pwd"}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	firstPorts, secondPorts := firstMSB.Ports(), secondMSB.Ports()
-	if firstPorts[3000] == secondPorts[3000] {
-		t.Fatalf("same guest port mapped to the same host port %d across instances", firstPorts[3000])
-	}
-	if firstPorts[3000] == firstPorts[5173] {
-		t.Fatal("distinct guest ports must not share one host port")
-	}
 	joined := strings.Join(msbLogLines(t, log), "\n")
-	if strings.Contains(joined, "-p 0.0.0.0:") || strings.Contains(joined, "-p :") {
-		t.Fatalf("published ports must bind loopback only: %s", joined)
+	if strings.Contains(joined, " -p ") {
+		t.Fatalf("Microsandbox sandboxes must not publish host ports (multi-tenant profile ignores -p): %s", joined)
 	}
-	if !strings.Contains(joined, "-p 127.0.0.1:") {
-		t.Fatalf("create must publish ports on loopback: %s", joined)
+	if !strings.Contains(joined, "--deployment-profile multi-tenant") {
+		t.Fatalf("create must keep the multi-tenant deployment profile: %s", joined)
 	}
 }
+
 
 func TestMSBSecretsNeverAppearInArgv(t *testing.T) {
 	log := installFakeMSB(t)

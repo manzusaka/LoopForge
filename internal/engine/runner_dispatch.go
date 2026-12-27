@@ -380,14 +380,8 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 			msg = fmt.Sprintf("%s (exit %d)", msg, *final.ExitCode)
 		}
 		err := explainGitAuthFailure(runnerNodeError(final.Outputs, msg), strings.TrimSpace(sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token) != "")
-		if state := domain.RunRecoveryForError(err); state == domain.RunRecoverySandboxNotReady || state == domain.RunRecoverySandboxResourcesExhausted {
-			attempt := 0
-			if nr := run.Nodes[node.ID]; nr != nil {
-				attempt = nr.Attempt
-			}
-			if rebound := e.recordMicrosandboxLaunchFailure(run, runnerID, node.ID, attempt, state, msg); rebound {
-				return "", errRunnerRebound
-			}
+		if rebound := e.rebindOnMicrosandboxLaunch(run, runnerID, node.ID, err, msg); rebound {
+			return "", errRunnerRebound
 		}
 		return "", err
 	case domain.RunnerTaskCanceled:
@@ -395,6 +389,45 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	default:
 		return "", fmt.Errorf("runner task ended in unexpected state %q", final.Status)
 	}
+}
+
+// runnerLaunchFailureState reports the sandbox-launch recovery state carried by
+// a failed runner task outcome, or "" when the failure is unrelated to a
+// Microsandbox launch.
+func runnerLaunchFailureState(err error) string {
+	switch state := domain.RunRecoveryForError(err); state {
+	case domain.RunRecoverySandboxNotReady, domain.RunRecoverySandboxResourcesExhausted:
+		return state
+	}
+	return ""
+}
+
+// runnerNodeAttempt resolves the node's live attempt so the requeue guard in
+// RequeueAutoRunAfterLaunchFailure matches the currently dispatched attempt
+// even when the caller's run snapshot went stale while awaiting the task.
+func (e *Engine) runnerNodeAttempt(runID, nodeID string, run domain.Run) int {
+	if live, ok := e.repo.RunProgress(runID); ok {
+		if nr := live.Nodes[nodeID]; nr != nil {
+			return nr.Attempt
+		}
+	}
+	if nr := run.Nodes[nodeID]; nr != nil {
+		return nr.Attempt
+	}
+	return 0
+}
+
+// rebindOnMicrosandboxLaunch inspects a failed runner task error and, when the
+// sandbox never started (pre-launch recheck) or the host ran out of resources,
+// records the launch-failure event; elastic auto-assigned runs whose VM has
+// not started are returned to the queue with the machine excluded. It reports
+// whether the run rebounded.
+func (e *Engine) rebindOnMicrosandboxLaunch(run domain.Run, runnerID, nodeID string, err error, detail string) bool {
+	state := runnerLaunchFailureState(err)
+	if state == "" {
+		return false
+	}
+	return e.recordMicrosandboxLaunchFailure(run, runnerID, nodeID, e.runnerNodeAttempt(run.ID, nodeID, run), state, detail)
 }
 
 // errRunnerRebound marks a run that returned to the elastic queue after its
@@ -653,7 +686,15 @@ func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run 
 		if message == "" {
 			message = "script failed on runner"
 		}
-		return final.Result, runnerNodeError(final.Outputs, message)
+		err := runnerNodeError(final.Outputs, message)
+		// Script nodes share the agent-path launch-failure semantics: a
+		// pre-launch recheck failure rebinds the elastic run to another
+		// candidate (AC-09), and resource exhaustion records the terminal
+		// banner without retrying or switching machines (AC-12).
+		if rebound := e.rebindOnMicrosandboxLaunch(run, runnerID, nodeID, err, message); rebound {
+			return final.Result, errRunnerRebound
+		}
+		return final.Result, err
 	}
 }
 
@@ -828,7 +869,8 @@ func (e *Engine) dispatchRunnerCommand(ctx context.Context, runnerID, runID stri
 		RunID:       runID,
 		NodeID:      nodeID,
 	}
-	if run, ok := e.repo.RunState(runID); ok {
+	run, hasRun := e.repo.RunState(runID)
+	if hasRun {
 		var err error
 		task.Sandbox, err = e.runnerSandboxSpec(run)
 		if err != nil {
@@ -864,7 +906,16 @@ func (e *Engine) dispatchRunnerCommand(ctx context.Context, runnerID, runID stri
 		if msg == "" {
 			msg = "command failed on runner"
 		}
-		return final.Result, runnerNodeError(final.Outputs, msg)
+		err := runnerNodeError(final.Outputs, msg)
+		// Gate commands run in the run's Microsandbox sandbox too: their
+		// pre-launch recheck failure rebinds the elastic run (AC-09), and a
+		// resource-exhausted host records the terminal banner (AC-12).
+		if hasRun {
+			if rebound := e.rebindOnMicrosandboxLaunch(run, runnerID, nodeID, err, msg); rebound {
+				return final.Result, errRunnerRebound
+			}
+		}
+		return final.Result, err
 	}
 }
 

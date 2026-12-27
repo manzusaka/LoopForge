@@ -221,10 +221,10 @@ function runnerMicrosandboxCheckStatusHTML(check){
   return `<span class="msb-check-bad">${escapeHTML(check.reason||lfT('未通过','Failed'))}</span>`;
 }
 function runnerMicrosandboxHTML(r){
-  const state=runnerMicrosandboxState(r);
+  const msbState=runnerMicrosandboxState(r);
   const report=r.microsandboxReadiness;
   const problems=r.microsandboxProblems!=null?r.microsandboxProblems:(report?((report.checks||[]).filter(c=>c.status==='failed'||c.status==='timeout').length):0);
-  const summary=state==='not_ready'&&problems>0?lfT(`未就绪 · ${problems} 项问题`,`Not ready · ${problems} problem${problems===1?'':'s'}`):'';
+  const summary=msbState==='not_ready'&&problems>0?lfT(`Microsandbox 未就绪 · ${problems} 项问题`,`Microsandbox not ready · ${problems} problem${problems===1?'':'s'}`):'';
   const checkedAt=report?.checkedAt?`<small>${escapeHTML(runnerLastSeen(report.checkedAt))}</small>`:'';
   const offline=r.status==='offline'?`<span class="hui-badge" data-tone="warn" data-size="sm"><span class="hui-badge-label">${lfT('机器离线','Machine offline')}</span></span>`:'';
   const checking=r.microsandboxChecking||runnerMicrosandboxRefreshPending.has(r.id)?`<span class="hui-badge" data-tone="info" data-size="sm"><span class="hui-badge-label">${lfT('检测中','Checking')}</span></span>`:'';
@@ -233,8 +233,8 @@ function runnerMicrosandboxHTML(r){
   const canRefresh=r.canRefreshMicrosandbox&&r.status==='online'&&versionOK&&!runnerMicrosandboxRefreshPending.has(r.id);
   const rows=(report?.checks||[]).map(c=>`<li class="msb-check-row"><span class="msb-check-name">${escapeHTML(runnerMicrosandboxCheckTitle(c.key))}</span>${runnerMicrosandboxCheckStatusHTML(c)}${c.fix?`<small class="msb-check-fix">${escapeHTML(c.fix)}</small>`:''}</li>`).join('');
   const details=rows?`<details class="msb-checks"><summary>${lfT('检查项与修复建议','Checks and fixes')}</summary><ul>${rows}</ul></details>`:'';
-  return `<div class="runner-msb${state==='ready'?' is-ready':''}">
-    <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${runnerMicrosandboxBadgeHTML(state)}${summary?`<span class="msb-summary">${escapeHTML(summary)}</span>`:''}${checkedAt}${offline}${checking}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
+  return `<div class="runner-msb${msbState==='ready'?' is-ready':''}">
+    <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${runnerMicrosandboxBadgeHTML(msbState)}${summary?`<span class="msb-summary">${escapeHTML(summary)}</span>`:''}${checkedAt}${offline}${checking}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
     ${details}
   </div>`;
 }

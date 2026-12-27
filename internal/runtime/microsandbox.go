@@ -395,7 +395,9 @@ func probeRunnerVersionCheck(ctx context.Context) domain.MicrosandboxCheck {
 	}
 	return domain.MicrosandboxCheck{
 		Status: domain.MicrosandboxCheckFailed,
-		Reason: fmt.Sprintf("Runner 版本 %s 低于最低要求 %s", microsandboxRunnerVersion, domain.RunnerVersionMicrosandbox),
+		// The check title already reads "Runner 版本"; keep the reason free of
+		// the duplicate label so summaries render "Runner 版本：0.13.9 低于最低要求 0.14.0".
+		Reason: fmt.Sprintf("%s 低于最低要求 %s", microsandboxRunnerVersion, domain.RunnerVersionMicrosandbox),
 		Fix:    "升级执行机器 Runner 至最低版本后重试",
 	}
 }

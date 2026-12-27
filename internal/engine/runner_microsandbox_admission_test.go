@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"agentflow/internal/apperr"
 	"agentflow/internal/domain"
 )
 
@@ -497,5 +500,141 @@ func TestPinnedMicrosandboxStartRejectsNotReadyMachine(t *testing.T) {
 		if !strings.Contains(message, want) {
 			t.Fatalf("rejection %q misses %q", message, want)
 		}
+	}
+}
+
+// AC-09 through the real dispatch chain: a script node's runner task on an
+// auto-assigned Microsandbox machine fails the pre-launch recheck (the runner
+// daemon completes the task with RecoveryState=sandbox_not_ready before any VM
+// started). The run must return to the elastic queue, exclude the broken
+// machine and finish on another ready candidate — the same rebinding agent
+// nodes already get. Regression for the review finding that only
+// dispatchRunnerTask was wired to recordMicrosandboxLaunchFailure.
+func TestAutoAssignScriptNodeRecheckFailureRebindsThroughDispatch(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	wf := f.msbWorkflow() // node "work" is Type: "script"
+	readyAt := time.Now().UTC().Add(-time.Minute)
+	first := f.msbMachine("msb-script-broken", 2, readyAt)
+	second := f.msbMachine("msb-script-spare", 2, readyAt)
+	f.limit(first.ID, 4)
+	f.limit(second.ID, 4)
+
+	f.e.ConfigureExecution("auto-api", "auto-host", time.Minute, true)
+	var mu sync.Mutex
+	var brokenID, spareID string
+	failures := map[string]int{}
+	// Claim and complete every queued runner task like a runner daemon would,
+	// failing only on the machine whose pre-launch recheck broke.
+	f.e.SetRunnerDispatchNotify(func(provider string) {
+		for _, queued := range f.s.RunnerTasks() {
+			if queued.Status != domain.RunnerTaskQueued || queued.NodeID == "" {
+				continue
+			}
+			run, ok := f.s.RunState(queued.RunID)
+			if !ok {
+				continue
+			}
+			machineID := run.ExecutionContext.ExecutionRunnerID
+			task, ok, err := f.s.ClaimRunnerTask(machineID, []string{provider}, time.Now().UTC(), time.Minute)
+			if err != nil || !ok {
+				continue
+			}
+			mu.Lock()
+			shouldFail := machineID == brokenID
+			if shouldFail {
+				failures[machineID]++
+			}
+			mu.Unlock()
+			if shouldFail {
+				_ = f.s.CompleteRunnerTask(task.ID, machineID, domain.RunnerTaskFailed, nil, "",
+					"create runner sandbox: Microsandbox 启动前复检未通过: msb image list failed", nil,
+					&domain.RunnerTaskOutputs{RecoveryState: domain.RunRecoverySandboxNotReady}, time.Now().UTC())
+			} else {
+				_ = f.s.CompleteRunnerTask(task.ID, machineID, domain.RunnerTaskSuccess, nil, "ok", "", nil, nil, time.Now().UTC())
+			}
+			f.e.NotifyRunnerTaskChanged(task.ID)
+		}
+	})
+
+	started := f.start(wf.ID, f.ec)
+	bound := f.state(started.ID, "running").ExecutionContext.ExecutionRunnerID
+	brokenID, spareID = first.ID, second.ID
+	if bound == second.ID {
+		brokenID, spareID = second.ID, first.ID
+	} else if bound != first.ID {
+		t.Fatalf("run bound to unexpected machine %s", bound)
+	}
+	f.e.ResumeInterruptedRuns()
+	// Wait for the real dispatch chain to requeue the run after the failed
+	// pre-launch recheck, then drive one deterministic promotion sweep so the
+	// rebind lands on the spare candidate.
+	var last domain.Run
+	requeueDeadline := time.Now().Add(8 * time.Second)
+	for {
+		last, _ = f.s.RunState(started.ID)
+		if last.Status == "queued" {
+			break
+		}
+		if last.Status == "failed" || last.Status == "succeeded" || time.Now().After(requeueDeadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if last.Status == "queued" {
+		f.sweepAt(time.Now().UTC().Add(time.Second))
+		// The rebound run is bound to the spare candidate; resume it through
+		// the real worker path like the promotion loop does in production.
+		f.e.ResumeInterruptedRuns()
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		last, _ = f.s.RunState(started.ID)
+		if last.Status == "succeeded" || last.Status == "failed" {
+			time.Sleep(300 * time.Millisecond)
+			last, _ = f.s.RunState(started.ID)
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	failedOnBroken := failures[brokenID]
+	mu.Unlock()
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = f.e.Drain(drainCtx)
+	nr := last.Nodes["work"]
+	if failedOnBroken == 0 {
+		t.Fatalf("runner task never dispatched to the broken machine: run=%s bound=%s node=%s", last.Status, last.ExecutionContext.ExecutionRunnerID, nr.Status)
+	}
+	if last.Status != "succeeded" || last.ExecutionContext.ExecutionRunnerID != spareID {
+		t.Fatalf("script node recheck failure must rebind to the spare machine: status=%s bound=%s node=%s/%s err=%s",
+			last.Status, last.ExecutionContext.ExecutionRunnerID, nr.Status, nr.RecoveryState, strings.TrimSpace(nr.Error))
+	}
+}
+
+// SPEC §5.2: when every candidate machine of a Microsandbox auto-assigned LOOP
+// is offline, the preflight/start rejection must still summarize one blocker
+// per machine under the structured microsandbox_no_ready_runner contract —
+// not fall back to the generic "no online machine" error.
+func TestAutoAssignAllOfflineMachinesSummarizePerMachineIssues(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	wf := f.msbWorkflow()
+	now := time.Now().UTC()
+	for _, id := range []string{"alloff-1", "alloff-2"} {
+		runner := f.msbMachine(id, 2, now.Add(-time.Minute))
+		if err := f.s.MarkRunnerOffline(runner.ID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preflight, err := f.e.PreflightSOPDefinition(context.Background(), wf, nil, f.ec)
+	if err != nil || preflight.Blocker == "" || len(preflight.Issues) < 2 {
+		t.Fatalf("all-offline preflight must summarize per-machine blockers, got err=%v blocker=%q issues=%d", err, preflight.Blocker, len(preflight.Issues))
+	}
+	_, startErr := f.e.StartWithRepositoriesContext(wf.ID, "all-offline", nil, f.ec)
+	appErr, ok := apperr.As(startErr)
+	code, _ := appErr.Fields["code"].(string)
+	issues, _ := appErr.Fields["issues"].([]PreflightIssue)
+	if startErr == nil || !ok || appErr.Kind != apperr.Conflict || code != "microsandbox_no_ready_runner" || len(issues) < 2 {
+		t.Fatalf("all-offline start must return 409 microsandbox_no_ready_runner with per-machine issues, got err=%v", startErr)
 	}
 }

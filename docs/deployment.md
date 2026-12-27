@@ -239,6 +239,8 @@ Preset images (optional but recommended): a sandbox whose Dockerfile is unchange
 
 Resource limits: a profile with explicit CPU/memory values translates to `--cpus`/`--memory` on `msb create`. When a VM launch fails because the host is out of free memory or KVM capacity, the run fails terminally with the request and available numbers in the message — no retry, no automatic machine switch, no downgrade to Docker. Instances are created with `--security restricted --deployment-profile multi-tenant`, carry `agentflow.managed=true` and `agentflow.sandbox=<id>` labels, and cleanup only ever touches instances carrying those labels.
 
+Port isolation: LoopForge never publishes Microsandbox guest ports on the host. Every instance is created with `--deployment-profile multi-tenant`, where `msb create` does not open host ports for `-p` mappings, so the isolation boundary for concurrent tasks is "each VM has its own network namespace and its ports stay inside it". Services inside a sandbox are reachable only from that sandbox; there is no host loopback forwarding between sandboxes.
+
 ### Slow networks: clone and image build limits
 
 Cloning a repository and building a custom sandbox image report progress while they work, and their errors keep the last lines of Git or Docker output. Conversations show the current Docker build step on the platform and on connected runners. A long, quiet Dockerfile step can continue until its caller or a configured limit stops the build. All settings take Go durations such as `90s` or `20m`. `0` turns a limit off. Set the variables on the platform process or execution machine that runs the command.
