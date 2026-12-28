@@ -666,8 +666,11 @@ func publicLiveRun(run domain.Run) domain.Run {
 		// the terminal failure reason, queue reason, launch-failure banner and
 		// rebind banner must survive the first SSE frame instead of being
 		// dropped as events: null.
-		if run.FailedBeforeAutoAssignment() || (run.Status == "failed" && (run.ExecutionContext.ExecutionMode == "" ||
-			run.ExecutionContext.ExecutionPinned || run.ExecutionContext.WorkflowRunnerPinned)) {
+		if run.Status == "failed" {
+			// Keep in lockstep with RunView (R7-M-7): a default-machine queue
+			// failure is written by the pinned-bucket sweep with
+			// ExecutionMode=runner and no pinned flag, so the old filter
+			// dropped the terminal reason from live SSE frames too.
 			appendLatestEvent(&run, events, domain.RunEventFailed)
 		}
 		if run.Status == "failed" {

@@ -45,6 +45,14 @@ func sandboxWorkspaceGuestMount(sb Sandbox) string {
 	return ""
 }
 
+// sandboxGuestIsolatedDriver reports whether a driver name runs commands in a
+// separate network namespace/kernel (Docker container or Microsandbox VM):
+// the host's 127.0.0.1 is unreachable from inside, so host-bound relays bind
+// non-loopback and advertise a guest-routable address instead.
+func sandboxGuestIsolatedDriver(driver string) bool {
+	return driver == domain.SandboxDriverDocker || driver == domain.SandboxDriverMicrosandbox
+}
+
 func bindCommand(ctx context.Context, sandbox Sandbox, workspace string, command CommandSpec, credentials RunCredentials) (CommandSpec, error) {
 	if command.bindingsPrepared {
 		return command, nil
@@ -403,11 +411,19 @@ func bindWorkspaceGitEnvironment(ctx context.Context, sandbox Sandbox, workspace
 		if httpBin != "" {
 			environment["GIT_EXEC_PATH"] = filepath.Join(tools, workspaceGitDistribution, "exec")
 		}
-		base := environment["PATH"]
-		if base == "" {
-			base = sandboxBasePath(sandbox)
+		// The Microsandbox launch preamble prepends $AGENTFLOW_WORKSPACE_GIT_BINS
+		// to the VM's own PATH (R7-M-8): exporting a PATH built from the host
+		// process would replace the image's PATH (with host directories that
+		// do not exist in the guest) and drop image PATH prefixes such as
+		// /opt/conda/bin. Native drivers execute on the host and keep the
+		// explicit PATH.
+		if sandboxDriver(sandbox) != domain.SandboxDriverMicrosandbox {
+			base := environment["PATH"]
+			if base == "" {
+				base = sandboxBasePath(sandbox)
+			}
+			environment["PATH"] = bins + string(os.PathListSeparator) + base
 		}
-		environment["PATH"] = bins + string(os.PathListSeparator) + base
 	}
 	return nil
 }
@@ -432,7 +448,9 @@ func workspaceGitHosts(hosts map[string]string) string {
 }
 
 // sandboxBasePath is the PATH a process in sandbox starts with: the profile's
-// (which carries an activated environment's tools) or the host's.
+// (which carries an activated environment's tools) or the host's. A
+// Microsandbox VM resolves its own image PATH — the host process PATH must
+// never leak into the guest (R7-M-8), so it returns "".
 func sandboxBasePath(sandbox Sandbox) string {
 	switch sb := unwrapSandbox(sandbox).(type) {
 	case *processSandbox:
@@ -443,6 +461,11 @@ func sandboxBasePath(sandbox Sandbox) string {
 		if path := sb.environment["PATH"]; path != "" {
 			return path
 		}
+	case *msbSandbox:
+		if path := sb.profile.Environment["PATH"]; path != "" {
+			return path
+		}
+		return ""
 	}
 	return os.Getenv("PATH")
 }

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"agentflow/internal/domain"
 )
 
 const runnerLoginLeaseEnv = "AGENTFLOW_RUNNER_LOGIN_TOKEN"
@@ -43,7 +45,12 @@ func runnerLoginNonce() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(data[:]), nil
 }
 
-func newRunnerLoginLease(ctx context.Context, manager *runnerLoginManager, source runnerLoginSource, docker bool) (*runnerLoginLease, error) {
+// newRunnerLoginLease stages a login refresh lease. isolatedDriver names the
+// sandbox driver the guest CLI runs in: Docker containers and Microsandbox
+// VMs are separate network namespaces / kernels, so the refresh endpoint
+// binds a non-loopback address and advertises a guest-routable host instead
+// of 127.0.0.1 (R7-H-3, R7-H-4).
+func newRunnerLoginLease(ctx context.Context, manager *runnerLoginManager, source runnerLoginSource, isolatedDriver string) (*runnerLoginLease, error) {
 	snapshot, err := manager.current(ctx, source)
 	if err != nil {
 		return nil, err
@@ -70,11 +77,19 @@ func newRunnerLoginLease(ctx context.Context, manager *runnerLoginManager, sourc
 	}
 	if source.provider == "codex" {
 		address, host := "127.0.0.1:0", "127.0.0.1"
-		if docker {
+		if sandboxGuestIsolatedDriver(isolatedDriver) {
 			address = "0.0.0.0:0"
-			host, _, err = conversationDockerAccess(ctx)
-			if err != nil {
-				return nil, err
+			switch isolatedDriver {
+			case domain.SandboxDriverDocker:
+				host, _, err = conversationDockerAccess(ctx)
+				if err != nil {
+					return nil, err
+				}
+			case domain.SandboxDriverMicrosandbox:
+				host, err = msbRelayHostAddress()
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		listener, err := net.Listen("tcp4", address)

@@ -370,7 +370,10 @@ func (h *runnersHandlers) platformRunnerStatus(ctx context.Context, projectID st
 	status.MicrosandboxState = string(state)
 	status.MicrosandboxReadiness = runtime.MicrosandboxPlatformReport()
 	status.MicrosandboxProblems = status.MicrosandboxReadiness.Problems()
-	status.MicrosandboxChecking = state == domain.MicrosandboxStateChecking
+	// An in-flight round means "checking" even before the first report lands:
+	// deriving the flag from the display state would render the 15-second
+	// first detection window as a plain unknown (R7-L-6).
+	status.MicrosandboxChecking = runtime.MicrosandboxPlatformChecking()
 	status.CanRefreshMicrosandbox = canEdit
 	status.MinMicrosandboxRunnerVersion = domain.RunnerVersionMicrosandbox
 	return status, nil
@@ -1004,7 +1007,11 @@ func (h *runnersHandlers) runnerHeartbeat(c *gin.Context) {
 	// CheckedAt must be the server receive time — never the runner's local
 	// clock, which can drift and permanently mislabel fresh reports as stale
 	// (or trust stale ones). The runner's own timings stay in the report.
-	if input.MicrosandboxReadiness != nil && input.MicrosandboxReadiness.CheckedAt != (time.Time{}) {
+	if input.MicrosandboxReadiness != nil {
+		// A nil-decision report (R7-L-2) may omit CheckedAt; stamping the
+		// server clock unconditionally keeps a zero time out of the
+		// DATETIME(3) column and stops a malformed client from failing its
+		// whole heartbeat update under strict MySQL sql_mode.
 		input.MicrosandboxReadiness.CheckedAt = now
 	}
 	if err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires); err != nil {

@@ -63,7 +63,7 @@ func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, g
 		}
 		previousStatus := nr.Status
 		nr.Error = err.Error()
-		nr.RecoveryState = domain.RunRecoveryForError(err)
+		nr.RecoveryState = nodeRunRecoveryState(err)
 		nr.FinishedAt = time.Now().UTC()
 		reworkBudget := node.RejectTo != "" && r.Nodes[node.RejectTo] != nil && r.Nodes[node.RejectTo].ReworkCount >= max(1, node.MaxReworks)
 		if shouldRetryFailedAttempt(node, nr.Attempt, err) && !gateReworkReject(allowReject, nr) {
@@ -136,6 +136,59 @@ func runWriteLockErrorCode(err error) uint16 {
 
 var errNodeArtifactCommit = errors.New("保存节点终态和产物失败")
 
+// recordLocalSandboxLaunchFailure persists the user-facing launch-failure
+// event for a run that failed on the platform's own execution because its
+// Microsandbox VM never started: the pre-launch recheck rejected the machine
+// or the host ran out of physical memory/KVM (R7-H-5). The runner path
+// records the same event through recordMicrosandboxLaunchFailure before the
+// node fails, so any existing run.launch_failed event suppresses the
+// duplicate here.
+func (e *Engine) recordLocalSandboxLaunchFailure(r *domain.Run) {
+	for _, ev := range r.Events {
+		if ev.Type == domain.RunEventLaunchFailed {
+			return
+		}
+	}
+	var nodeID, state, detail string
+	for _, node := range r.WorkflowSnapshot.Nodes {
+		if nr := r.Nodes[node.ID]; nr != nil && nr.Status == "failed" &&
+			(nr.RecoveryState == domain.RunRecoverySandboxNotReady || nr.RecoveryState == domain.RunRecoverySandboxResourcesExhausted) {
+			nodeID, state, detail = node.ID, nr.RecoveryState, nr.Error
+			break
+		}
+	}
+	if nodeID == "" {
+		return
+	}
+	message := fmt.Sprintf("本地执行机器 Microsandbox 启动前复检未通过：%s。请修复后重试", detail)
+	if state == domain.RunRecoverySandboxResourcesExhausted {
+		message = fmt.Sprintf("本地执行机器物理资源不足，已直接停止，未重试、未切换机器、未降级。详情：%s", detail)
+	}
+	e.eventCode(r, nodeID, domain.RunEventLaunchFailed, message, state)
+}
+
+// nodeRunRecoveryState maps a node failure to its run recovery state. The
+// domain wrapper (WithRunRecovery) stays the primary source — it carries the
+// runner-side classification — and the platform-local Microsandbox launch
+// errors are recognized by their typed sentinel so a local msb VM whose
+// pre-launch recheck failed or whose host ran out of physical memory/KVM gets
+// the same no-retry, no-rebind-on-same-machine semantics as the runner path
+// (R7-H-5, SPEC §4/AC-12).
+func nodeRunRecoveryState(err error) string {
+	if state := domain.RunRecoveryForError(err); state != domain.RunRecoveryNone {
+		return state
+	}
+	var exhausted runtime.ErrSandboxResourcesExhausted
+	if errors.As(err, &exhausted) {
+		return domain.RunRecoverySandboxResourcesExhausted
+	}
+	var notReady runtime.ErrMicrosandboxNotReady
+	if errors.As(err, &notReady) {
+		return domain.RunRecoverySandboxNotReady
+	}
+	return domain.RunRecoveryNone
+}
+
 func shouldRetryFailedAttempt(node domain.WorkflowNode, attempt int, err error) bool {
 	// A failed artifact write follows a completed execution, which may have side effects.
 	if errors.Is(err, errRunnerExitUnconfirmed) || errors.Is(err, ErrWorkspaceControlConfiguration) ||
@@ -146,7 +199,7 @@ func shouldRetryFailedAttempt(node domain.WorkflowNode, attempt int, err error) 
 	// resources exhausted) must not burn retry attempts in the same place:
 	// auto-assignment rebinds before the VM starts, everything else needs a
 	// human to repair the machine.
-	switch domain.RunRecoveryForError(err) {
+	switch nodeRunRecoveryState(err) {
 	case domain.RunRecoverySandboxNotReady, domain.RunRecoverySandboxResourcesExhausted:
 		return false
 	}
@@ -448,6 +501,7 @@ func (e *Engine) finishAtReason(id string, generation int, status, msg string, r
 				e.event(r, "", "run.finish_ignored", "仍有活动节点，忽略过期的失败收尾")
 				return
 			}
+			e.recordLocalSandboxLaunchFailure(r)
 		}
 		if finalStatus == "cancelled" || finalStatus == "failed" {
 			e.cancelRunningNodes(r)

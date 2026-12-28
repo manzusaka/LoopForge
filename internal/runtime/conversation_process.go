@@ -716,7 +716,11 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 				return result, err
 			}
 		}
-		url, closeRelay, err := startConversationRelay(procCtx, req.Token, forward, spec != nil && spec.Profile.Driver == domain.SandboxDriverDocker)
+		relayDriver := ""
+		if spec != nil {
+			relayDriver = spec.Profile.Driver
+		}
+		url, closeRelay, err := startConversationRelay(procCtx, req.Token, forward, relayDriver)
 		if err != nil {
 			return ConversationProcessResult{}, err
 		}
@@ -781,7 +785,11 @@ func (p *ConversationProcessPool) start(ctx context.Context, root, workspace str
 		return ConversationProcessResult{}, fmt.Errorf("该 CLI 不支持使用执行机器的本机登录")
 	}
 	if supported {
-		cleanupLogin, localEnv, err = prepareConversationRunnerLogin(root, login, req.Command.RunnerLogin, spec != nil && spec.Profile.Driver == domain.SandboxDriverDocker)
+		guestDriver := ""
+		if spec != nil {
+			guestDriver = spec.Profile.Driver
+		}
+		cleanupLogin, localEnv, err = prepareConversationRunnerLogin(root, login, req.Command.RunnerLogin, guestDriver)
 		if err != nil {
 			return ConversationProcessResult{}, err
 		}
@@ -1042,9 +1050,14 @@ func conversationBinary(provider string) string {
 	}
 }
 
-func startConversationRelay(ctx context.Context, token string, forward ConversationToolForward, docker bool) (string, func(), error) {
+// startConversationRelay binds the token-protected relay the sandboxed CLI
+// calls back into. The bind address and advertised host depend on where the
+// guest can route to: native processes share the host loopback, Docker
+// containers and Microsandbox VMs (separate network namespaces / kernels,
+// R7-H-3) need a non-loopback bind and a guest-routable host address.
+func startConversationRelay(ctx context.Context, token string, forward ConversationToolForward, driver string) (string, func(), error) {
 	address := "127.0.0.1:0"
-	if docker {
+	if sandboxGuestIsolatedDriver(driver) {
 		address = "0.0.0.0:0"
 	}
 	listener, err := net.Listen("tcp", address)
@@ -1090,8 +1103,19 @@ func startConversationRelay(ctx context.Context, token string, forward Conversat
 	stop := func() { _ = server.Close() }
 	stopContext := context.AfterFunc(ctx, stop)
 	host := "127.0.0.1"
-	if docker {
+	if driver == domain.SandboxDriverDocker {
 		host, _, err = conversationDockerAccess(ctx)
+		if err != nil {
+			stopContext()
+			stop()
+			return "", nil, &ConversationWorkspaceSetupError{Cause: err}
+		}
+	} else if driver == domain.SandboxDriverMicrosandbox {
+		// The VM reaches the host through its gateway, so the relay host is a
+		// non-loopback host address (ensureStarted granted the matching
+		// egress rule at create time). A missing address fails the setup
+		// instead of advertising an unreachable 127.0.0.1 URL.
+		host, err = msbRelayHostAddress()
 		if err != nil {
 			stopContext()
 			stop()

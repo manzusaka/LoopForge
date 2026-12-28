@@ -626,7 +626,14 @@ func (h *agentToolGateway) startConversationWorkspace(s *AgentToolSession, conv 
 	// downgrade to Docker or lightweight isolation.
 	if conversationSandboxKind(sandbox) == domain.SandboxDriverMicrosandbox {
 		if target.RunnerID == "" {
-			if !h.engine.LocalExecutionEnabled() || !assistantMicrosandboxPlatformAvailable() {
+			// Distinguish "local execution disabled (draining)" from a failed
+			// readiness state: a readiness-based message would render empty
+			// while the platform report still passes (R7-L-11).
+			if !h.engine.LocalExecutionEnabled() {
+				return domain.Run{}, apperr.Newf(apperr.Conflict, "%s", "平台执行机器当前暂停接收本地执行任务（正在排空或未启用本地执行），无法启动 Microsandbox 对话工作区；请稍后重试或选择其他执行机器").
+					With("code", "microsandbox_unavailable").With("machine", "平台执行机器")
+			}
+			if !assistantMicrosandboxPlatformAvailable() {
 				// The wording follows the platform node's concrete readiness
 				// state (checking, stale, failing checks) instead of a generic
 				// "not supported" sentence.

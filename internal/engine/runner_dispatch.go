@@ -395,7 +395,7 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 // a failed runner task outcome, or "" when the failure is unrelated to a
 // Microsandbox launch.
 func runnerLaunchFailureState(err error) string {
-	switch state := domain.RunRecoveryForError(err); state {
+	switch state := nodeRunRecoveryState(err); state {
 	case domain.RunRecoverySandboxNotReady, domain.RunRecoverySandboxResourcesExhausted:
 		return state
 	}

@@ -130,6 +130,11 @@ func serverLifecycleContext(bg *Background) context.Context {
 	return context.Background()
 }
 
+// platformReadinessLoop gates the process-level platform Microsandbox
+// detection loop: at most one loop driver per process, whoever builds the
+// first eligible server (R7-L-8).
+var platformReadinessLoop stdsync.Once
+
 // NewWithNotificationsAndBackground ties autonomous group follow-ups to the
 // caller's shutdown context. The returned stop function cancels and joins them.
 // Cancelling ctx stops claiming; running work is only cancelled by Stop.
@@ -228,12 +233,21 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
 	api.runners.startRunnerSweeper()
 	// The platform execution node runs the same local Microsandbox readiness
 	// loop as a Runner when it executes locally, so platform admission reads
-	// a structured report instead of a cached boolean probe.
+	// a structured report instead of a cached boolean probe. The detector is
+	// a process-level singleton, so the loop driver starts at most once
+	// regardless of how many servers a process builds (R7-L-8): repeated
+	// construction must not accumulate loop drivers or skew the 150-180s
+	// cadence, and the probe must not borrow the SOP claim context, whose
+	// cancellation (drain) would silently stop platform detection while HTTP
+	// still serves it.
+	// The eligibility check stays outside the Once: a first ineligible server
+	// must not consume the one start a later eligible server needs.
 	if api.engine != nil && api.engine.LocalExecutionEnabled() {
-		// Tie the loop to the server's lifecycle context so repeated server
-		// construction (tests, multi-instance) cannot accumulate independent
-		// loop drivers for the singleton detector.
-		runtime.StartMicrosandboxReadinessLoop(serverLifecycleContext(bg), nil)
+		platformReadinessLoop.Do(func() {
+			runAfterGate(bg.gate(), func() {
+				runtime.StartMicrosandboxReadinessLoop(context.WithoutCancel(serverLifecycleContext(bg)), nil)
+			})
+		})
 	}
 	runAfterGate(bg.gate(), api.evolution.startReplayMonitor)
 	if bg != nil && bg.sopDetectionContext != nil {

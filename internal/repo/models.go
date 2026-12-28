@@ -551,7 +551,7 @@ type runnerRow struct {
 	MicrosandboxAvailable  bool       `gorm:"column:microsandbox_available"`
 	MicrosandboxReadiness  []byte     `gorm:"column:microsandbox_readiness;type:json"`
 	MicrosandboxCheckedAt  *time.Time `gorm:"column:microsandbox_checked_at"`
-	MicrosandboxChecking   bool       `gorm:"column:microsandbox_checking"`
+	MicrosandboxChecking   bool       `gorm:"column:microsandbox_checking;not null;default:false"`
 	Labels                 []byte     `gorm:"column:labels;type:json"`
 	MaxConcurrency         int        `gorm:"column:max_concurrency"`
 	RunLimit               *int       `gorm:"column:run_limit"`

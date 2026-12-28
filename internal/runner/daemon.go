@@ -792,7 +792,15 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 		}
 		result.outputs.DockerExit = result.dockerExit
 	}
-	if task.Invocation != nil && result.status == domain.RunnerTaskFailed {
+	// Every failed task reports its recovery state (R7-L-1): the engine maps
+	// it regardless of how the task was dispatched, so a terminal Command
+	// task (Invocation == nil) whose VM never started carries the same
+	// sandbox_not_ready / sandbox_resources_exhausted contract as an
+	// invocation task.
+	if result.status == domain.RunnerTaskFailed {
+		if result.outputs == nil {
+			result.outputs = &domain.RunnerTaskOutputs{}
+		}
 		result.outputs.RecoveryState = result.recoveryState
 		if result.outputs.RecoveryState == "" {
 			result.outputs.RecoveryState = domain.RunRecoveryNone
@@ -1183,10 +1191,14 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 		return finish(execResult{status: domain.RunnerTaskSuccess, exitCode: 0, result: prepared.BuiltinResult})
 	}
 	argv := prepared.Command.Argv
-	if sandbox == nil || !strings.EqualFold(task.Sandbox.Profile.Driver, "docker") {
+	// Docker containers and Microsandbox VMs both resolve CLIs inside the
+	// guest image (R7-H-4): the host-resolved path (e.g. an nvm prefix on the
+	// runner host) does not exist in the guest, so the sandboxed drivers keep
+	// the bare argv and the guest login shell resolves them.
+	if sandbox == nil || !sandboxUsesWorkspaceMount(driver) {
 		argv = resolveCommandPath(argv)
 	}
-	argv, credentialEnv, err := bindInvocationCredentials(inv, prepared.Command.CredentialBindings, argv, workspace, driver == domain.SandboxDriverDocker)
+	argv, credentialEnv, err := bindInvocationCredentials(inv, prepared.Command.CredentialBindings, argv, workspace, sandboxUsesWorkspaceMount(driver))
 	if err != nil {
 		return execResult{status: domain.RunnerTaskFailed, errMsg: err.Error()}, nil
 	}
@@ -1366,6 +1378,14 @@ func invocationRepositoryContexts(inv *domain.RunnerInvocation) []domain.Reposit
 	return out
 }
 
+// sandboxUsesWorkspaceMount reports whether the sandbox driver exposes the
+// workspace to guest processes at /workspace: Docker containers and
+// Microsandbox VMs do (R7-H-4), native drivers run on the host.
+func sandboxUsesWorkspaceMount(driver string) bool {
+	return strings.EqualFold(driver, domain.SandboxDriverDocker) ||
+		strings.EqualFold(driver, domain.SandboxDriverMicrosandbox)
+}
+
 func bindSandboxPrivateHome(workspace, driver, provider string, env map[string]string) (map[string]string, error) {
 	home := filepath.Join(workspace, ".agentflow", "private-home", provider)
 	tmp := filepath.Join(workspace, ".agentflow", "tmp", provider)
@@ -1378,7 +1398,7 @@ func bindSandboxPrivateHome(workspace, driver, provider string, env map[string]s
 	if env == nil {
 		env = map[string]string{}
 	}
-	if strings.EqualFold(driver, "docker") {
+	if sandboxUsesWorkspaceMount(driver) {
 		env["HOME"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "private-home", provider))
 		env["TMPDIR"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "tmp", provider))
 	} else {

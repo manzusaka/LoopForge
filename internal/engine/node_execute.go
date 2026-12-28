@@ -545,8 +545,13 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		if !continuingInterruptedAttempt(nr) {
 			nr.Attempt++
 			// A fresh attempt must not show the previous attempt's output next
-			// to its own error; failure paths only fill an empty Output.
+			// to its own error; failure paths only fill an empty Output. The
+			// previous attempt's Error is cleared too (R7-M-4): a persisted
+			// error from attempt N would make requeueResetInFlightNodes treat
+			// the pristine attempt N+1 as already-worked work and refuse the
+			// machine switch the SPEC requires after a recheck failure.
 			nr.Output = ""
+			nr.Error = ""
 		}
 		executionAttempt = nr.Attempt
 		nr.StartedAt = time.Now().UTC()

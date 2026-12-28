@@ -36,8 +36,8 @@ func runnerLoginSpec(provider string) (conversationLoginSpec, bool) {
 // Copy only the native CLI's login file into its isolated conversation home.
 // This runs on the executing machine. The file never goes through the control
 // connection or enters the synchronized asset set.
-func prepareConversationRunnerLogin(root string, login conversationLoginSpec, enabled bool, docker ...bool) (func() error, map[string]string, error) {
-	return prepareRunnerLogin(AgentCLIHome{Base: root, Rel: "home"}, login, enabled, docker...)
+func prepareConversationRunnerLogin(root string, login conversationLoginSpec, enabled bool, isolatedDriver ...string) (func() error, map[string]string, error) {
+	return prepareRunnerLogin(AgentCLIHome{Base: root, Rel: "home"}, login, enabled, isolatedDriver...)
 }
 
 // PrepareRunnerSandboxLogin stages the selected CLI's login in the node's
@@ -50,7 +50,7 @@ func PrepareRunnerSandboxLogin(sandbox Sandbox, provider, runID, nodeID string) 
 	}
 	scope := sha256.Sum256([]byte(runID + "\x00" + nodeID))
 	home := WorkspaceAgentCLIHome(sandbox.Workspace(), fmt.Sprintf("%s-login-%x", provider, scope[:12]))
-	cleanup, env, err := prepareRunnerLogin(home, login, true, sandboxDriver(sandbox) == "docker")
+	cleanup, env, err := prepareRunnerLogin(home, login, true, sandboxDriver(sandbox))
 	if err != nil {
 		if cleanup != nil {
 			err = errors.Join(err, cleanup())
@@ -61,7 +61,7 @@ func PrepareRunnerSandboxLogin(sandbox Sandbox, provider, runID, nodeID string) 
 		env = map[string]string{}
 	}
 	homePath := home.Path()
-	if sandboxDriver(sandbox) == "docker" {
+	if sandboxWorkspaceGuestMount(sandbox) != "" {
 		homePath = filepath.ToSlash(filepath.Join("/workspace", home.Rel))
 	}
 	env["HOME"] = homePath
@@ -96,13 +96,13 @@ func PrepareRunnerAgentCLILogin(sandbox Sandbox, command CommandSpec) (map[strin
 		return nil, nil, err
 	}
 	env["TMPDIR"] = tmp
-	if sandboxDriver(sandbox) == "docker" {
+	if sandboxWorkspaceGuestMount(sandbox) != "" {
 		env["TMPDIR"] = filepath.ToSlash(filepath.Join("/workspace", ".agentflow", "tmp", PrivateHomeName(command)))
 	}
 	return env, cleanup, nil
 }
 
-func prepareRunnerLogin(home AgentCLIHome, login conversationLoginSpec, enabled bool, docker ...bool) (func() error, map[string]string, error) {
+func prepareRunnerLogin(home AgentCLIHome, login conversationLoginSpec, enabled bool, isolatedDriver ...string) (func() error, map[string]string, error) {
 	home.Rel = filepath.Join(home.Rel, login.dir)
 	target, err := openAgentCLIHome(home)
 	if err != nil {
@@ -150,7 +150,11 @@ func prepareRunnerLogin(home AgentCLIHome, login conversationLoginSpec, enabled 
 		if _, parseErr := parseRunnerOAuth(source.provider, data); parseErr == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
-			lease, leaseErr := newRunnerLoginLease(ctx, nativeRunnerLogins, source, len(docker) > 0 && docker[0])
+			driver := ""
+			if len(isolatedDriver) > 0 {
+				driver = isolatedDriver[0]
+			}
+			lease, leaseErr := newRunnerLoginLease(ctx, nativeRunnerLogins, source, driver)
 			if leaseErr != nil {
 				return nil, nil, fmt.Errorf("执行机器上的 %s 登录暂时无法续期：%w", login.label, leaseErr)
 			}

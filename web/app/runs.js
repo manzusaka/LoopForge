@@ -548,10 +548,15 @@ function runAwaitsConfirmation(r){
   if(r?.status==='waiting')return true;
   return r?.status==='running'&&Object.values(r.nodes||{}).some(n=>n?.status==='waiting_approval');
 }
+// Any failed node at all — regardless of run status — drives the banner /
+// recovery-panel mutex chain and the runHasFailedStep open-run filter alike.
+function runHasAnyFailedStep(r){
+  return Object.values(r?.nodes||{}).some(n=>n?.status==='failed');
+}
 // A failed step remains visible when other branches finish and the run waits at a gate.
 function runHasFailedStep(r){
   const open=r?.status==='running'||(r?.status==='waiting'&&runAwaitsConfirmation(r));
-  return open&&!r.pauseRequested&&!r.cancelRequested&&Object.values(r.nodes||{}).some(n=>n?.status==='failed');
+  return open&&!r.pauseRequested&&!r.cancelRequested&&runHasAnyFailedStep(r);
 }
 // failedstep: a step failed and the run is still open; waiting: a step needs a
 // human; active: steps are running by themselves. A failure is never hidden by
@@ -3406,15 +3411,18 @@ function renderRunDetail(r){
   if(r.status==='queued'){
     host.querySelector('[data-cancel-run]')?.replaceChildren(document.createTextNode('取消排队'));
     host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',queuedRunCalloutHTML(r));
-  }else if(failReason&&!runHasFailedStep(r)){
+  }else if(failReason&&!runHasAnyFailedStep(r)){
     // Admission/queue failures keep every node pending and carry only the
     // run.failed event (pinned Microsandbox queue timeouts and dependency
-    // failures included — SPEC §4.2/§5.2). A run with a real failed step
-    // keeps its node recovery panel instead of this banner. Only runs that
-    // actually waited in an admission queue may claim the "queued machine
-    // wait" title; a run that failed on its second node never queued and
-    // needs a neutral headline.
-    const queued=!!r.queueEnteredAt||(r.events||[]).some(event=>event.type==='run.queued');
+    // failures included — SPEC §4.2/§5.2). The guard is a real failed-node
+    // check (R7-H-6): runHasFailedStep is scoped to open runs, so a failed
+    // run with a genuinely failed step would otherwise take this branch and
+    // lose its node recovery panel. Only runs that actually waited in an
+    // admission queue may claim the "queued machine wait" title; a run that
+    // failed on its second node never queued and needs a neutral headline.
+    // Go time.Time zero serializes as "0001-01-01T00:00:00Z" (truthy), so a
+    // parsed timestamp guards the queueEnteredAt check.
+    const queued=(r.events||[]).some(event=>event.type==='run.queued')||(r.queueEnteredAt&&Date.parse(r.queueEnteredAt)>0);
     const elastic=queued&&r.executionContext?.executionPool==='project-auto'&&!r.executionContext.executionMode;
     const title=!queued?lfT('运行失败','Run failed'):elastic?lfT('自动分配失败','Automatic assignment failed'):lfT('排队等待执行机器失败','Queued machine wait failed');
     host.querySelector('.run-detail-header')?.insertAdjacentHTML('afterend',`<div class="approval-callout"><b>${title}</b><p>${escapeHTML(failReason)}</p></div>`);
@@ -4397,8 +4405,13 @@ function runLaunchFailureCalloutHTML(r){
   const events=r.events||[];
   const event=runLatestEvent(events,'run.launch_failed');
   if(!event)return '';
-  const failed=runLatestEvent(events,'run.failed');
-  if(failed&&runEventTime(failed)>runEventTime(event))return '';
+  // A launch failure is stale only when the run demonstrably continued after
+  // it: an execution.unbound rebind recorded later than the launch failure.
+  // The terminal run.failed that settles the same launch failure is written
+  // immediately after it by the same failure path (R7-H-6), so a timestamp
+  // comparison against run.failed would hide every real banner.
+  const unbound=runLatestEvent(events,'execution.unbound');
+  if(unbound&&runEventTime(unbound)>runEventTime(event))return '';
   const resource=event.code==='sandbox_resources_exhausted';
   return `<div class="approval-callout launch-failed-callout"><b>${resource?lfT('宿主机物理资源不足，已直接停止','Host out of resources; the run stopped'):lfT('Microsandbox 启动前复检未通过','Microsandbox pre-launch recheck failed')}</b><p>${escapeHTML(event.message)}</p></div>`;
 }

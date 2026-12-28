@@ -112,7 +112,7 @@ func (h *runnersHandlers) runnerMicrosandboxRefresh(c *gin.Context) {
 		Operation: domain.RunnerWorkspaceOperationReadiness,
 	})
 	if err != nil {
-		if rpcCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(rpcCtx.Err(), context.DeadlineExceeded) {
 			// The RPC timed out but the runner-side round may still be
 			// running. Keep the checking marker set so the response, the
 			// database and the card all agree: the next heartbeat settles it.
@@ -127,6 +127,13 @@ func (h *runnersHandlers) runnerMicrosandboxRefresh(c *gin.Context) {
 			})
 			return
 		}
+		// A client disconnect is not a detection timeout (R7-L-7): the caller
+		// is gone, so release the checking marker instead of parking the
+		// machine in "checking" until the next heartbeat.
+		if rpcCtx.Err() != nil {
+			_ = h.repo.SaveMicrosandboxReadiness(id, nil, false)
+			return
+		}
 		if clearErr := h.repo.SaveMicrosandboxReadiness(id, nil, false); errors.Is(clearErr, repo.ErrRunnerNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "执行机器不存在"})
 			return
@@ -139,7 +146,13 @@ func (h *runnersHandlers) runnerMicrosandboxRefresh(c *gin.Context) {
 	}
 	if response.Error != "" {
 		_ = h.repo.SaveMicrosandboxReadiness(id, nil, false)
-		c.JSON(http.StatusBadGateway, gin.H{"error": response.Error})
+		// The runner answered with its own status (concurrency 429, self-update
+		// 409): pass it through instead of masking every refusal as 502.
+		status := response.Status
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		c.JSON(status, gin.H{"code": response.Code, "error": response.Error})
 		return
 	}
 	var report domain.MicrosandboxReadiness

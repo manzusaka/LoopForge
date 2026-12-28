@@ -755,3 +755,69 @@ func TestMSBSuperviseProbeTransientFailureIsNotCached(t *testing.T) {
 		t.Fatal("a successful probe must be cached")
 	}
 }
+
+// R7-C-1: the guest secret file must survive until the command's launcher
+// runs. A regression that removed the guest copy right after `msb copy` made
+// the launcher fail closed (exit 97) before the real command started. This
+// fake msb actually performs the copy into a simulated tmpfs, executes the
+// guest `rm -f` and runs the launcher script, so the failure mode the
+// reviewer reproduced is covered end to end.
+func TestMSBSecretsReachCommandBeforeGuestCleanup(t *testing.T) {
+	bin := t.TempDir()
+	guestFS := filepath.Join(t.TempDir(), "tmpfs")
+	if err := os.MkdirAll(guestFS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(bin, "msb")
+	scriptBody := `#!/usr/bin/env bash
+set -u
+case "$1" in
+  copy)
+    src="$2"; dst="$3"; dst="${dst#*:}"; dst="$FAKE_TMPFS$dst"
+    mkdir -p "$(dirname "$dst")"; cp "$src" "$dst"; exit 0 ;;
+  exec)
+    while [ $# -gt 0 ]; do case "$1" in -w|-e) shift 2 ;; --) shift; break ;; *) shift ;; esac; done
+    if [ "$1" = "rm" ] && [ "$2" = "-f" ]; then
+      p="$3"; rm -f "$FAKE_TMPFS$p"; exit 0
+    fi
+    newscript="${3//\/run\/loopforge-secrets/$FAKE_TMPFS\/run\/loopforge-secrets}"
+    guest="${5//\/run\/loopforge-secrets/$FAKE_TMPFS\/run\/loopforge-secrets}"
+    shift 5
+    exec /bin/sh -c "$newscript" msb-secret-launch "$guest" "$@"
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_TMPFS", guestFS)
+	msbBinary = syncOnceValuePath(script)
+	t.Cleanup(func() { msbBinary = syncOnceValuePath("msb") })
+	usePassingReadinessLoop(t)
+
+	ws := t.TempDir()
+	profile, dockerfile := testMSBProfile()
+	sbIface, err := createMicrosandbox(context.Background(), "repro-secret", ws, profile, SandboxRequirements{}, dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := sbIface.(*msbSandbox)
+	sb.started = true
+
+	command := CommandSpec{Argv: []string{"sh", "-c", `printf '%s' "$ANTHROPIC_API_KEY" > "` + ws + `/secret_out"`}}
+	command.projectCredentialEnv = map[string]string{"ANTHROPIC_API_KEY": "super-secret-value"}
+	if _, execErr := sb.Exec(context.Background(), command, nil); execErr != nil {
+		t.Fatalf("the secret command must run: %v", execErr)
+	}
+	data, err := os.ReadFile(filepath.Join(ws, "secret_out"))
+	if err != nil || string(data) != "super-secret-value" {
+		t.Fatalf("the command must see the secret value, got %q err=%v", string(data), err)
+	}
+	// After the exec the deferred cleanup removed the guest copy.
+	entries, _ := filepath.Glob(filepath.Join(guestFS, msbSecretsMount, "secrets-*.env"))
+	if len(entries) != 0 {
+		t.Fatalf("the deferred cleanup must remove the guest secret copy, left %v", entries)
+	}
+}

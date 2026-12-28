@@ -136,7 +136,7 @@ func TestManagedLoginOfficialCodex(t *testing.T) {
 	}
 	t.Setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", issuer.URL+"/token")
 	manager := &runnerLoginManager{stateDir: t.TempDir(), client: issuer.Client()}
-	lease, err := newRunnerLoginLease(context.Background(), manager, source, false)
+	lease, err := newRunnerLoginLease(context.Background(), manager, source, "")
 	if err != nil {
 		t.Fatal(err)
 	}

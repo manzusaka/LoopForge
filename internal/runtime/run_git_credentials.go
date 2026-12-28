@@ -67,7 +67,7 @@ func prepareRunGitBinding(ctx context.Context, sandbox Sandbox, command CommandS
 		}
 		encoded, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
 		return encoded, err
-	}, sandboxDriver(sandbox) == "docker")
+	}, sandboxDriver(sandbox))
 	if err != nil {
 		return CommandSpec{}, noop, err
 	}

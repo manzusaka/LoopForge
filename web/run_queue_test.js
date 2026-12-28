@@ -26,7 +26,7 @@ async function flush() { for (let i=0; i<12; i++) await Promise.resolve(); }
 async function main() {
   const statuses = load({}, [
     'normalizeRunStatus', 'runStatus', 'runFailurePhase', 'runIsGroupMode',
-    'runAwaitsConfirmation', 'runHasFailedStep', 'runLiveState', 'runMatchesFilter',
+    'runAwaitsConfirmation', 'runHasAnyFailedStep', 'runHasFailedStep', 'runLiveState', 'runMatchesFilter',
     'runDisplayStatus', 'runDisplayStatusClass', 'runControlSignature', 'runControlToast',
     'runBannerEventsSignature', 'runLatestEvent',
   ]);

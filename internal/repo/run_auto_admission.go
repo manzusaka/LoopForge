@@ -12,6 +12,7 @@ import (
 	"agentflow/internal/domain"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type AutoAssignPlan struct {
@@ -255,10 +256,12 @@ func (r *RunsRepo) failUnreachablePinnedRuns(eval *AutoAssignEvaluator) error {
 // requeueResetInFlightNodes rolls it — and every parallel sibling still in
 // the same pristine dispatched state — back to pre-dispatch pending inside
 // the same transaction, so the whole in-flight attempt set is consistent
-// when the run re-enters the queue. The run keeps its FIFO position
-// (queue_entered_at is preserved), the failed machine is recorded in
-// ExcludedRunnerIDs until a fresh passing report arrives, and an
-// execution.unbound event explains the reassignment.
+// when the run re-enters the queue. A run that never queued before is stamped
+// with the current queue_entered_at (R7-M-2): a NULL queue_entered_at sorts
+// ahead of every FIFO waiter and would jump the re-queued run to the front of
+// the elastic queue; an existing position is preserved. The failed machine is
+// recorded in ExcludedRunnerIDs until a fresh passing report arrives, and
+// execution.unbound plus run.queued events explain the reassignment.
 // It returns false when the run does not qualify for the rebind and must fail
 // on its node instead: any in-flight node that already recorded work (or the
 // dispatched node itself in a non-pristine state) makes a reset lossy.
@@ -271,7 +274,10 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 			return err
 		}
 		var row runRow
-		if err := tx.Where("id = ?", runID).Take(&row).Error; err != nil {
+		// The run row lock comes first (R7-M-3): writeRunOnce locks runs →
+		// run_nodes, so this transaction must follow the same order or the
+		// two paths can AB-BA deadlock on MySQL.
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", runID).Take(&row).Error; err != nil {
 			return err
 		}
 		run := runFromRow(row)
@@ -280,7 +286,16 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 			ec.ExecutionRunnerID != runnerID || ec.WorkflowRunnerPinned || run.IsWorkspace() {
 			return nil
 		}
-		if !requeueResetInFlightNodes(tx, runID, nodeID, attempt) {
+		reset, err := requeueResetInFlightNodes(tx, runID, nodeID, attempt)
+		if err != nil {
+			// A non-pristine node is a legitimate "no rebind" decision; any
+			// other error is a database failure that must surface (R7-M-3).
+			if !errors.Is(err, errNodeNotPristine) {
+				return err
+			}
+			return nil
+		}
+		if !reset {
 			return nil
 		}
 		if !slices.Contains(ec.ExcludedRunnerIDs, runnerID) {
@@ -298,13 +313,15 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 			queueEntered = now
 		}
 		// A targeted header update keeps the lease and workspace columns the
-		// engine owns; queue_entered_at stays untouched to preserve the FIFO
-		// position in the elastic queue.
+		// engine owns; queue_entered_at keeps an existing FIFO position and
+		// stamps the current time for a run that was admitted directly
+		// without ever queueing (R7-M-2).
 		result := tx.Model(&runRow{}).Where("id = ? AND status = ? AND revision = ?", runID, "running", row.Revision).
 			Updates(map[string]any{
 				"status": "queued", "admission_state": "queued",
 				"quota_bucket": projectAutoBucketPrefix + ec.ProjectID, "quota_project_id": ec.ProjectID,
 				"quota_exempt": false, "execution_context": jsonBytes(ec),
+				"queue_entered_at": queueEntered,
 				"owner_instance_id": "", "lease_until": nil, "execution_generation": 0,
 				"cancel_requested": false, "pause_requested": false,
 				"revision": gorm.Expr("revision + 1"), "updated_at": now,
@@ -325,11 +342,19 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 			domain.RunRecoverySandboxNotReady, now); err != nil {
 			return err
 		}
+		// The run re-enters the elastic queue, so its queue reason event must
+		// exist for RunView/SSE consumers (R7-M-2).
+		if err := appendAdmissionRunEvent(tx, runID, domain.RunEventQueued,
+			"执行机器启动前复检未通过，等待重新分配兼容机器", now); err != nil {
+			return err
+		}
 		requeued = true
 		return nil
 	}, r.admissionTxOptions()...)
 	return requeued, err
 }
+
+var errNodeNotPristine = errors.New("run node already produced work; rebind refused")
 
 // requeueResetInFlightNodes rolls back every pristine in-flight node of the
 // run to its pre-dispatch pending state, undoing executeNode's attempt
@@ -340,17 +365,25 @@ func (r *RunsRepo) RequeueAutoRunAfterLaunchFailure(runID, runnerID, nodeID stri
 // orphans to a misleading failure. The dispatched node (nodeID/attempt) must
 // be in the exact pristine in-flight state; every other running node must
 // also be pristine (no recorded output or error). Any non-pristine node
-// makes the reset lossy, so the whole rebind is refused — the run then fails
-// on its node instead of silently losing state — and no row is modified.
+// makes the reset lossy, so the whole rebind is refused with
+// errNodeNotPristine — the run then fails on its node instead of silently
+// losing state — and no row is modified.
 // Nodes waiting on a gate (pending_input) keep their durable state and are
 // left untouched.
-func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) bool {
+// R7-M-3: the caller takes the runs row lock before this read (matching the
+// writeRunOnce lock order), the node rows are read with FOR UPDATE so a
+// sibling completing between the read and the upsert cannot be overwritten
+// with its stale snapshot, and every update re-checks the pristine state
+// with a WHERE guard whose RowsAffected must be 1. Database errors return
+// instead of collapsing into "not eligible" — a DB failure must surface as
+// an error, not masquerade as a decision.
+func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) (bool, error) {
 	if nodeID == "" || attempt <= 0 {
-		return false
+		return false, nil
 	}
 	var nodeRows []runNodeRow
-	if err := tx.Where("run_id = ?", runID).Find(&nodeRows).Error; err != nil {
-		return false
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("run_id = ?", runID).Find(&nodeRows).Error; err != nil {
+		return false, err
 	}
 	dispatched := false
 	for _, nodeRow := range nodeRows {
@@ -359,21 +392,21 @@ func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) b
 		}
 		var node domain.NodeRun
 		if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
-			return false
+			return false, fmt.Errorf("decode node %s payload: %w", nodeRow.NodeID, err)
 		}
 		pristine := strings.TrimSpace(node.Output) == "" && strings.TrimSpace(node.Error) == ""
 		if nodeRow.NodeID == nodeID {
 			dispatched = true
 			if nodeRow.Attempt != attempt {
-				return false
+				return false, nil
 			}
 		}
 		if !pristine || nodeRow.Attempt <= 0 {
-			return false
+			return false, errNodeNotPristine
 		}
 	}
 	if !dispatched {
-		return false
+		return false, nil
 	}
 	for _, nodeRow := range nodeRows {
 		if nodeRow.Status != "running" {
@@ -381,7 +414,7 @@ func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) b
 		}
 		var node domain.NodeRun
 		if err := json.Unmarshal(nodeRow.Payload, &node); err != nil {
-			return false
+			return false, fmt.Errorf("decode node %s payload: %w", nodeRow.NodeID, err)
 		}
 		node.Status = "pending"
 		node.Attempt = nodeRow.Attempt - 1
@@ -389,13 +422,27 @@ func requeueResetInFlightNodes(tx *gorm.DB, runID, nodeID string, attempt int) b
 		node.Activity = ""
 		node.GateResult = nil
 		node.RouteDecision = nil
-		if err := upsert(tx, "run_nodes", map[string]any{
-			"run_id": runID, "node_id": nodeRow.NodeID, "status": node.Status, "attempt": node.Attempt, "payload": mustJSON(node),
-		}); err != nil {
-			return false
+		// A reset node has no recorded failure: a stale Error from a previous
+		// attempt must not survive into the pending state (R7-M-4).
+		node.Error = ""
+		node.Output = ""
+		result := tx.Model(&runNodeRow{}).
+			Where("run_id = ? AND node_id = ? AND status = ? AND attempt = ?",
+				runID, nodeRow.NodeID, "running", nodeRow.Attempt).
+			Updates(map[string]any{
+				"status": node.Status, "attempt": node.Attempt, "payload": mustJSON(node),
+			})
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 0 {
+			// The node changed under us (a sibling outcome committed its
+			// result between the locked read and this update): refuse the
+			// rebind instead of overwriting the newer state.
+			return false, errNodeNotPristine
 		}
 	}
-	return true
+	return true, nil
 }
 
 const autoQueuePageSize = 20

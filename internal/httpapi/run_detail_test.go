@@ -61,9 +61,11 @@ func TestRunDetailAndPublicLiveIncludeAutoAssignFailure(t *testing.T) {
 				Message: "兼容的项目执行机器已离线超过 2 分钟，请启动执行机器后重试",
 			}
 			run.Events = append(run.Events, failed)
-			if scenario.executionMode == "" {
-				want = append(want, failed)
-			}
+			// R7-M-7: every failed run exposes its latest terminal run.failed
+			// reason. The previous mode/pinned filter dropped default-machine
+			// queue failures (ExecutionMode=runner without a pinned flag),
+			// so the "already-bound" scenario now expects the event too.
+			want = append(want, failed)
 			if err := s.PutRun(run); err != nil {
 				t.Fatal(err)
 			}

@@ -60,18 +60,23 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
   // Same semantics as the machine card: server-derived Microsandbox state.
   const msbState = known && runnerId && machine ? machine.microsandboxState || "unknown" : "";
   const msbProblems = known && runnerId && machine ? machine.microsandboxProblems || 0 : 0;
+  const machineOffline = known && machine ? machine.status !== "online" : false;
+  // An offline machine never shows an in-flight "checking" or a historical
+  // "ready" badge: the offline state wins (R7-L-5, machine card parity).
   const msbBadge =
-    msbState === "not_ready"
-      ? uiText(`Microsandbox 未就绪（${msbProblems}）`, `Microsandbox not ready (${msbProblems})`)
-      : msbState === "checking"
-        ? uiText("Microsandbox 检测中", "Microsandbox checking")
-        : msbState === "stale"
-          ? uiText("Microsandbox 检测结果已过期", "Microsandbox result stale")
-          : msbState === "upgrade_runner"
-            ? uiText("需升级 Runner", "Runner upgrade required")
-            : msbState === "unsupported"
-              ? uiText("不支持 Microsandbox", "No Microsandbox")
-              : "";
+    machineOffline && (msbState === "checking" || msbState === "ready")
+      ? uiText("机器离线", "Machine offline")
+      : msbState === "not_ready"
+        ? uiText(`Microsandbox 未就绪（${msbProblems}）`, `Microsandbox not ready (${msbProblems})`)
+        : msbState === "checking"
+          ? uiText("Microsandbox 检测中", "Microsandbox checking")
+          : msbState === "stale"
+            ? uiText("Microsandbox 检测结果已过期", "Microsandbox result stale")
+            : msbState === "upgrade_runner"
+              ? uiText("需升级 Runner", "Runner upgrade required")
+              : msbState === "unsupported"
+                ? uiText("不支持 Microsandbox", "No Microsandbox")
+                : "";
 
   if (locked)
     return (
@@ -113,9 +118,10 @@ export default function ExecutionMachinePicker({ chat, onManage }) {
         ...(chat.availableMachines || []).map((row) => {
           const msbState = row.microsandboxState || "unknown";
           const machineOffline = row.status !== "online";
-          // 历史就绪报告不得在离线机器旁继续作为现行「就绪」标识展示。
+          // 历史就绪报告不得在离线机器旁继续作为现行「就绪」标识展示；进行中
+          // 的检测在离线机器上同样不得显示为「检测中」（R7-L-5，与机器卡片一致）。
           const msbLabel =
-            machineOffline && msbState === "ready"
+            machineOffline && (msbState === "ready" || msbState === "checking")
               ? ""
               : msbState === "ready"
                 ? uiText("Microsandbox 就绪", "Microsandbox ready")

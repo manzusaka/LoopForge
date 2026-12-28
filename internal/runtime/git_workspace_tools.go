@@ -97,15 +97,18 @@ func prepareWorkspaceGitTools(ctx context.Context, sandbox Sandbox, workspace st
 		if msb != nil && strings.TrimSpace(msb.workspace) != "" {
 			workspace = msb.workspace
 		}
+		gitToolsMountRoot := ""
 		if msb != nil {
-			// A Microsandbox VM only sees the workspace through its /workspace
-			// mount, so the Git helpers are staged inside the workspace and the
-			// returned root is the guest path the credential helper and PATH
-			// entries must use inside the VM.
-			host, err = msbWorkspaceGitToolsHostDir(workspace)
+			// The Git helpers stage outside the workspace (R7-M-8): the host
+			// directory is a managed sibling that ensureStarted already mounts
+			// at msbGitToolsMount, and the returned root is the guest mount
+			// path the credential helper and PATH entries must use inside the
+			// VM — never a workspace copy the guest can rewrite.
+			host, err = msbGitToolsHostDir(workspace)
 			if err != nil {
 				return "", "", err
 			}
+			gitToolsMountRoot = host
 		} else {
 			host, err = nativeGitToolsRoot()
 			if err != nil {
@@ -142,10 +145,11 @@ func prepareWorkspaceGitTools(ctx context.Context, sandbox Sandbox, workspace st
 		}
 		root = host
 		if msb != nil {
-			root = msbGuestWorkspacePath(workspace, host)
-			if root == "" {
-				return "", "", fmt.Errorf("Git 凭据辅助目录 %s 不在 Microsandbox 挂载工作区内", host)
+			rel, relErr := filepath.Rel(gitToolsMountRoot, host)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, "..") {
+				return "", "", fmt.Errorf("Git 凭据辅助目录 %s 超出 Microsandbox 挂载根 %s", host, gitToolsMountRoot)
 			}
+			root = msbGitToolsMount + "/" + filepath.ToSlash(rel)
 		}
 	}
 	if err := installWorkspaceGitHelper(ctx, sandbox, host); err != nil {

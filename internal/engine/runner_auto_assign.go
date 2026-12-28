@@ -308,7 +308,10 @@ func (e *Engine) microsandboxSummaryIssues(ec domain.TelemetryContext, now time.
 	}
 	if pool := e.platformAutoCandidates(ec.ProjectID, true); len(pool) > 0 || e.localPlatformOnline() {
 		for _, candidate := range pool {
-			add(candidate.runner, true)
+			// Cloud-pool candidates are real machines (R7-L-9): summarize each
+			// with its own readiness report instead of collapsing them all
+			// into one "平台执行机器" entry computed from the local probe.
+			add(candidate.runner, candidate.runner.ID == "")
 		}
 		if e.localPlatformOnline() {
 			add(domain.Runner{}, true)
@@ -415,17 +418,25 @@ func (e *Engine) checkAutoRunReachable(run domain.Run, now time.Time) string {
 	graceStart := run.QueueEnteredAt
 	for _, candidate := range e.autoAssignCandidates(ec, true) {
 		if runnerExcluded(run, candidate) ||
-			e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) != nil ||
-			!e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) {
+			e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) != nil {
 			continue
 		}
-		if candidate.runner.ID == "" || candidate.runner.Status == domain.RunnerStatusOnline {
-			return ""
+		// Offline candidates are judged before any online-only readiness
+		// check (R7-M-1): a Microsandbox-ready machine that dropped offline
+		// must reach the 2-minute offline grace like a Docker machine, instead
+		// of MicrosandboxAdmissionReady (which requires online) filtering it
+		// out and the run failing immediately with a non-offline reason.
+		if candidate.runner.ID != "" && candidate.runner.Status != domain.RunnerStatusOnline {
+			offline = true
+			if since := runnerOfflineSince(candidate.runner); since.After(graceStart) {
+				graceStart = since
+			}
+			continue
 		}
-		offline = true
-		if since := runnerOfflineSince(candidate.runner); since.After(graceStart) {
-			graceStart = since
+		if !e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) {
+			continue
 		}
+		return ""
 	}
 	if offline {
 		if now.Sub(graceStart) <= autoAssignOfflineGrace {

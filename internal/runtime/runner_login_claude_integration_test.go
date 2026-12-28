@@ -78,7 +78,7 @@ func TestManagedLoginOfficialClaude(t *testing.T) {
 	}
 	var leases []*runnerLoginLease
 	for range 3 {
-		lease, err := newRunnerLoginLease(ctx, manager, source, false)
+		lease, err := newRunnerLoginLease(ctx, manager, source, "")
 		if err != nil {
 			t.Fatal(err)
 		}

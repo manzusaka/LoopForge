@@ -479,6 +479,33 @@ type MicrosandboxReadiness struct {
 	CheckedAt  time.Time           `json:"checkedAt"`
 	DurationMs int64               `json:"durationMs"`
 	Checks     []MicrosandboxCheck `json:"checks"`
+	// Epoch+Round identify the reporting process (process start time) and the
+	// monotonically increasing completed round within it (R7-L-2): the server
+	// uses them to reject an out-of-order heartbeat replaying an older round,
+	// which would otherwise roll a newer report back and renew its freshness
+	// TTL. Legacy reports without both values carry no ordering information
+	// and are always accepted.
+	Epoch int64 `json:"epoch,omitempty"`
+	Round int64 `json:"round,omitempty"`
+}
+
+// Supersedes reports whether this report is a strictly newer round than the
+// stored one. Reports without epoch/round (older daemons) supersede anything:
+// no ordering information means no reason to reject.
+func (r *MicrosandboxReadiness) Supersedes(other *MicrosandboxReadiness) bool {
+	if r == nil {
+		return false
+	}
+	if other == nil || (other.Epoch == 0 && other.Round == 0) {
+		return true
+	}
+	if r.Epoch == 0 && r.Round == 0 {
+		return true
+	}
+	if r.Epoch != other.Epoch {
+		return r.Epoch > other.Epoch
+	}
+	return r.Round > other.Round
 }
 
 func (r *MicrosandboxReadiness) Check(key string) MicrosandboxCheck {

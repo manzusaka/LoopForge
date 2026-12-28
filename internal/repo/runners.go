@@ -240,6 +240,7 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 		"runner_version": v.RunnerVersion, "labels": jsonBytes(v.Labels), "max_concurrency": v.MaxConcurrency,
 		"native_sandbox_available": v.NativeSandboxAvailable,
 		"microsandbox_available":   v.MicrosandboxAvailable,
+		"microsandbox_checking":    v.MicrosandboxChecking,
 		"owner_user_id":            nullableInt64(v.OwnerUserID), "session_token_hash": v.SessionTokenHash,
 		"session_expires_at": v.SessionExpiresAt, "runtimes": jsonBytes(v.Runtimes),
 		"last_seen_at": v.LastSeenAt, "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
@@ -442,9 +443,16 @@ func applyMicrosandboxReadinessValues(updates map[string]any, report *domain.Mic
 }
 
 // SaveMicrosandboxReadiness persists one readiness report and settles the
-// manual refresh marker. A nil report only updates the marker.
+// manual refresh marker. A nil report only updates the marker. A report that
+// does not supersede the stored round (a slow refresh losing to a newer
+// background round) keeps the stored report columns (R7-L-2).
 func (r *RunnersRepo) SaveMicrosandboxReadiness(id string, report *domain.MicrosandboxReadiness, checking bool) error {
 	updates := map[string]any{"microsandbox_checking": checking, "updated_at": time.Now().UTC()}
+	if report != nil {
+		if current, ok := r.runnerRow(id); ok && !report.Supersedes(current.MicrosandboxReadiness) {
+			report = nil
+		}
+	}
 	if err := applyMicrosandboxReadinessValues(updates, report); err != nil {
 		return err
 	}
@@ -533,10 +541,18 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 	// (old daemon) keeps the previous report and its checked-at timestamp.
 	// A daemon that stopped checking reports Checking=false and settles the
 	// manual refresh marker through this channel too.
-	if err := applyMicrosandboxReadinessValues(updates, report.MicrosandboxReadiness); err != nil {
-		return err
+	// An out-of-order heartbeat replaying an older round (network delay after
+	// a manual refresh) must not roll the newer report back, renew its TTL
+	// with a re-stamped CheckedAt, or flip the checking flag the newer round
+	// already settled (R7-L-2).
+	staleRound := ok && report.MicrosandboxReadiness != nil &&
+		!report.MicrosandboxReadiness.Supersedes(current.MicrosandboxReadiness)
+	if !staleRound {
+		if err := applyMicrosandboxReadinessValues(updates, report.MicrosandboxReadiness); err != nil {
+			return err
+		}
+		updates["microsandbox_checking"] = report.MicrosandboxChecking
 	}
-	updates["microsandbox_checking"] = report.MicrosandboxChecking
 	if version := strings.TrimSpace(report.Version); version != "" {
 		updates["runner_version"] = version
 	}

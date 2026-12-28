@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentflow/internal/domain"
@@ -115,6 +116,16 @@ func MicrosandboxPlatformState() domain.MicrosandboxState {
 	return platform.MicrosandboxReadinessState(defaultReadinessLoop.now())
 }
 
+// MicrosandboxPlatformChecking reports whether a platform-local readiness
+// round is in flight right now — including the window before the first
+// report lands, where a derived display state cannot distinguish "checking"
+// from "unknown" (R7-L-6).
+func MicrosandboxPlatformChecking() bool {
+	defaultReadinessLoop.mu.Lock()
+	defer defaultReadinessLoop.mu.Unlock()
+	return defaultReadinessLoop.inflight != nil
+}
+
 // ErrMicrosandboxNotReady is returned before a Microsandbox VM is created when
 // the authoritative runner-local recheck did not pass every check.
 type ErrMicrosandboxNotReady struct {
@@ -170,6 +181,11 @@ type microsandboxReadinessLoop struct {
 	mu       sync.Mutex
 	inflight *readinessRound
 	last     *domain.MicrosandboxReadiness
+	// epoch+roundSeq stamp every completed report with the reporting process
+	// identity and a monotonic round number, so the server can reject an
+	// out-of-order heartbeat replaying an older round (R7-L-2).
+	epoch    int64
+	roundSeq atomic.Int64
 	// clock and randSource are injectable so tests can assert scheduling.
 	clock      func() time.Time
 	randSource func() time.Duration
@@ -354,11 +370,16 @@ func (l *microsandboxReadinessLoop) executeRound(ctx context.Context) *domain.Mi
 		check.Key = key
 		checks = append(checks, check)
 	}
+	if l.epoch == 0 {
+		l.epoch = startedAt.UnixNano()
+	}
 	report := &domain.MicrosandboxReadiness{
 		StartedAt:  startedAt,
 		CheckedAt:  finishedAt,
 		DurationMs: finishedAt.Sub(startedAt).Milliseconds(),
 		Checks:     checks,
+		Epoch:      l.epoch,
+		Round:      l.roundSeq.Add(1),
 	}
 	log.Printf("microsandbox readiness round finished in %dms: problems=%d ready=%t",
 		report.DurationMs, report.Problems(), report.Ready())

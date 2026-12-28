@@ -30,7 +30,7 @@ func TestConversationRelayKeepsPendingToolCallOpen(t *testing.T) {
 			return json.RawMessage(reply), nil
 		}
 	}
-	url, stop, err := startConversationRelay(ctx, "test-token", forward, false)
+	url, stop, err := startConversationRelay(ctx, "test-token", forward, "")
 	if err != nil {
 		t.Fatal(err)
 	}

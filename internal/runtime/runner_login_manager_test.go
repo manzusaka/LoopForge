@@ -299,7 +299,7 @@ func TestRunnerLoginLeaseKeepsRefreshTokenOnHost(t *testing.T) {
 	manager := &runnerLoginManager{stateDir: t.TempDir(), refresh: func(context.Context, string, []byte) ([]byte, error) { calls.Add(1); return renewed, nil }}
 	var leases []*runnerLoginLease
 	for range 3 {
-		lease, err := newRunnerLoginLease(context.Background(), manager, source, false)
+		lease, err := newRunnerLoginLease(context.Background(), manager, source, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -522,7 +522,7 @@ for line in sys.stdin:
 		t.Run(tc.name, func(t *testing.T) {
 			source, _, renewed := managedLoginFixture(t, "claude-code")
 			manager := &runnerLoginManager{stateDir: t.TempDir(), refresh: func(context.Context, string, []byte) ([]byte, error) { return renewed, nil }}
-			lease, err := newRunnerLoginLease(t.Context(), manager, source, false)
+			lease, err := newRunnerLoginLease(t.Context(), manager, source, "")
 			if err != nil {
 				t.Fatal(err)
 			}

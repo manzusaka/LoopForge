@@ -16,7 +16,14 @@ func (e *Engine) AppendRunEvent(runID, typ, msg string) {
 }
 
 func (e *Engine) event(r *domain.Run, nodeID, t, msg string) {
-	r.Events = append(r.Events, domain.RunEvent{ID: fmt.Sprintf("evt-%d", time.Now().UnixNano()), RunID: r.ID, NodeID: nodeID, Type: t, Message: msg, Timestamp: time.Now().UTC()})
+	e.eventCode(r, nodeID, t, msg, "")
+}
+
+// eventCode appends a classified event: Code mirrors the recovery-state
+// vocabulary (e.g. sandbox_resources_exhausted) so the frontend renders a
+// matching banner without string-matching the message.
+func (e *Engine) eventCode(r *domain.Run, nodeID, t, msg, code string) {
+	r.Events = append(r.Events, domain.RunEvent{ID: fmt.Sprintf("evt-%d", time.Now().UnixNano()), RunID: r.ID, NodeID: nodeID, Type: t, Message: msg, Code: code, Timestamp: time.Now().UTC()})
 }
 
 func (e *Engine) observe(runID, nodeID string, observation domain.TelemetryEvent) {

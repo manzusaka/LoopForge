@@ -450,12 +450,14 @@ func (r *RunsRepo) RunView(id string) (domain.Run, bool) {
 				return domain.Run{}, false
 			}
 		}
-		if run.Status == "failed" && (run.ExecutionContext.ExecutionMode == "" ||
-			run.ExecutionContext.ExecutionPinned || run.ExecutionContext.WorkflowRunnerPinned) {
-			// Only admission failures write run.failed: an unbound elastic run
-			// or a pinned queued run whose machine went unreachable. An
-			// already-bound run never re-queues, so its stale admission
-			// failure must not masquerade as this run's terminal reason.
+		if run.Status == "failed" {
+			// The newest run.failed event is this run's terminal reason (R7-M-7):
+			// a default-machine queue failure written by
+			// failUnreachablePinnedRuns carries ExecutionMode=runner without
+			// either pinned flag, and the earlier mode/pinned filter dropped
+			// exactly those reasons. seq DESC always returns the latest
+			// terminal event, so a stale admission failure can never outrank
+			// the newer terminal write.
 			if err := r.loadRunViewEvent(&run, domain.RunEventFailed, "seq DESC"); err != nil {
 				return domain.Run{}, false
 			}

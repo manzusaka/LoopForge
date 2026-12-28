@@ -240,7 +240,8 @@ function runnerMicrosandboxHTML(r){
   const badge=checking&&!offline?runnerMicrosandboxBadgeHTML('checking'):offline?offlineBadge:runnerMicrosandboxBadgeHTML(msbState);
   // 未就绪摘要本身即展开入口（SPEC §5.1「点击展开所有已检测问题」），不再
   // 另设一行「检查项与修复建议」；无摘要时保留原入口文案。
-  const details=rows?`<details class="msb-checks"><summary>${escapeHTML(summary||lfT('检查项与修复建议','Checks and fixes'))}</summary><ul>${rows}</ul></details>`:'';
+  // A stable id lets the 15s poll restore the expanded state (R7-L-3).
+  const details=rows?`<details class="msb-checks" id="msb-checks-${escapeHTML(r.id)}"><summary>${escapeHTML(summary||lfT('检查项与修复建议','Checks and fixes'))}</summary><ul>${rows}</ul></details>`:'';
   return `<div class="runner-msb${showReady?' is-ready':''}">
     <div class="runner-msb-head"><span class="runner-msb-title">${lfT('Microsandbox','Microsandbox')}</span>${badge}${staleReady}${checkedAt}${canRefresh?`<button class="button ghost small" type="button" data-runner-msb-refresh="${escapeHTML(r.id)}">${huiIcon('refresh')}<span>${lfT('刷新检测','Refresh')}</span></button>`:''}</div>
     ${details}
@@ -541,7 +542,11 @@ function renderRunnersView(){
     }else{
       text=lfT('在平台云端执行','Runs in the platform cloud');
     }
-    const readyCount=runners.filter(r=>runnerMicrosandboxState(r)==='ready').length;
+    // The pool counter mirrors the card semantics (R7-L-4): an offline
+    // machine's fresh passing report is a historical fact, not usable
+    // capacity, so only an online machine with a live (non-checking) ready
+    // report counts.
+    const readyCount=runners.filter(r=>r.status==='online'&&!r.microsandboxChecking&&runnerMicrosandboxState(r)==='ready').length;
     if(readyCount>0)text+=lfT(` · ${readyCount} 台 Microsandbox 就绪`,` · ${readyCount} Microsandbox ready`);
     poolStatus.textContent=text;poolStatus.classList.toggle('warn',warn);
   }
@@ -552,6 +557,11 @@ function renderRunnersView(){
   const focusedRename=document.activeElement?.dataset.runnerRename;
   const focusedPrivilege=document.activeElement?.dataset.runnerPrivilegedSandbox;
   const focusedPlatform=document.activeElement?.hasAttribute('data-runner-platform-default');
+  // A background refresh must not collapse an expanded "not ready" list the
+  // user is reading (R7-L-3): the open <details> ids and a focus inside one
+  // are captured before the DOM is replaced and restored after it.
+  const openMsbChecks=new Set([...document.querySelectorAll('details.msb-checks[open]')].map(el=>el.id).filter(Boolean));
+  const focusedMsbChecks=document.activeElement?.closest?.('details.msb-checks')?.id||'';
   closeRunnerRuntimeMenu();
   const platformSection=$('#platformRunnerSection');
   const platformHost=$('#platformRunnerHost');
@@ -610,6 +620,13 @@ function renderRunnersView(){
     </article>`;
   }).join('');
   list.innerHTML=runnerCards||`<div class="runner-empty"><b>${lfT('还没有机器','No runners yet')}</b><span>${lfT('执行上方命令后自动出现','Runners appear here after you run the command above')}</span></div>`;
+  // Restore the expanded check lists and the reading focus after the poll
+  // re-render (R7-L-3).
+  for(const id of openMsbChecks){
+    const el=document.getElementById(id);
+    if(el)el.open=true;
+  }
+  if(focusedMsbChecks)document.getElementById(focusedMsbChecks)?.querySelector('summary')?.focus?.({preventScroll:true});
   const platformDefault=platformHost?.querySelector('[data-runner-platform-default]');
   if(platformDefault){
     platformDefault.onclick=()=>setDefaultRunner('',projectId,projectMode==='platform'?'':'platform');

@@ -226,19 +226,13 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	if err != nil {
 		return domain.Run{}, err
 	}
-	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverDocker {
-		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
-		compatible := runner.SupportsNativeSandbox(profile.Driver)
-		if profile.Driver == domain.SandboxDriverMicrosandbox {
-			compatible = runner.MicrosandboxAdmissionReady(time.Now())
-		}
-		if !compatible {
-			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)
-		}
-	}
 	// An explicitly targeted Microsandbox machine is rejected synchronously
 	// when it is offline, outdated, unsupported or not ready: a pinned run
-	// never transfers to another machine and never silently waits.
+	// never transfers to another machine and never silently waits. This
+	// detailed check runs before the generic workflow-pinned 409 below
+	// (R7-M-6), so a Microsandbox machine bound through the workflow runner
+	// reports its machine name, concrete offline/version/KVM reasons and
+	// code instead of a bare "不支持沙箱" sentence.
 	if profile.Driver == domain.SandboxDriverMicrosandbox && executionContext.ExecutionRunnerID != "" &&
 		executionContext.ExecutionPool != domain.ExecutionPoolProjectAuto {
 		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
@@ -248,6 +242,16 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 				"无法启动 Microsandbox：指定的执行机器 %s %s。系统不会转移到其他机器，修复后重试。",
 				machine, strings.Join(reasons, "；")).
 				With("code", "microsandbox_unavailable").With("machine", machine)
+		}
+	}
+	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverDocker {
+		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
+		compatible := runner.SupportsNativeSandbox(profile.Driver)
+		if profile.Driver == domain.SandboxDriverMicrosandbox {
+			compatible = runner.MicrosandboxAdmissionReady(time.Now())
+		}
+		if !compatible {
+			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)
 		}
 	}
 	if err := e.requireRunnerSandboxVersion(executionContext.ExecutionRunnerID, profile); err != nil {
