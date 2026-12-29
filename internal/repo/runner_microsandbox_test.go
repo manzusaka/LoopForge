@@ -231,12 +231,13 @@ func TestMySQLRunnerMicrosandboxJSONAndLocking(t *testing.T) {
 	if err != nil || newTok == "tok-init" {
 		t.Fatalf("expected token rotation, got %q err=%v", newTok, err)
 	}
-	finalTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b", Microsandbox: msbPassReport(newTok, "inst-b", time.Now().UTC().Add(45*time.Second), true)}, time.Now().UTC().Add(50*time.Second), time.Now().UTC().Add(time.Hour))
+	finalProbedAt := time.Now().UTC().Add(45 * time.Second)
+	finalTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b", Microsandbox: msbPassReport(newTok, "inst-b", finalProbedAt, true)}, time.Now().UTC().Add(50*time.Second), time.Now().UTC().Add(time.Hour))
 	if err != nil || finalTok != newTok {
 		t.Fatalf("final heartbeat err=%v tok=%s", err, finalTok)
 	}
 	finalRow, _ := s.Runner(id)
-	if finalRow.MicrosandboxReport == nil || !finalRow.MicrosandboxReport.Ready || finalRow.MicrosandboxReport.InstanceID != "inst-b" || !finalRow.MicrosandboxReport.ProbedAt.Equal(time.Now().UTC().Add(45*time.Second)) {
+	if finalRow.MicrosandboxReport == nil || !finalRow.MicrosandboxReport.Ready || finalRow.MicrosandboxReport.InstanceID != "inst-b" || !finalRow.MicrosandboxReport.ProbedAt.Equal(finalProbedAt) {
 		t.Fatalf("final report mismatch: %+v", finalRow.MicrosandboxReport)
 	}
 }
