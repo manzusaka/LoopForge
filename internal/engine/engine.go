@@ -95,6 +95,7 @@ type Engine struct {
 
 	obsMu      sync.Mutex
 	obsPending []pendingObservation
+	obsLoad    map[string]observationLoad
 	obsKick    chan struct{}
 
 	WorkspaceActive              func(domain.Run) bool
