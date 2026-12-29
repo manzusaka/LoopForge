@@ -1,8 +1,6 @@
 package httpapi
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"time"
 
 	"agentflow/internal/config"
@@ -10,20 +8,8 @@ import (
 	"agentflow/internal/repo"
 )
 
-func newMicrosandboxProbeToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return randomID() + randomID()
-	}
-	return hex.EncodeToString(b)
-}
-
-func loadMicrosandboxSettings() config.MicrosandboxConfig {
-	return config.LoadMicrosandboxConfig()
-}
-
 func microsandboxProbePayload(token string) domain.RunnerMicrosandboxProbeConfig {
-	c := loadMicrosandboxSettings()
+	c := config.LoadMicrosandboxConfig()
 	return domain.RunnerMicrosandboxProbeConfig{
 		IntervalSeconds:  int(c.Interval / time.Second),
 		TimeoutSeconds:   int(c.Timeout / time.Second),
@@ -34,7 +20,7 @@ func microsandboxProbePayload(token string) domain.RunnerMicrosandboxProbeConfig
 }
 
 func currentMicrosandboxThresholds() domain.MicrosandboxThresholds {
-	c := loadMicrosandboxSettings()
+	c := config.LoadMicrosandboxConfig()
 	return domain.MicrosandboxThresholds{MinRunnerVersion: c.MinRunnerVersion, MinMsbVersion: c.MinMsbVersion}
 }
 

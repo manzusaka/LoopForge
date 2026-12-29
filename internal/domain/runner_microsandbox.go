@@ -1,9 +1,16 @@
 package domain
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"sync/atomic"
+
 	"agentflow/internal/config"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -443,18 +450,26 @@ func EvaluateNodeMicrosandbox(osName, arch, runnerVersion string, online bool, r
 	// Server-side independent msb version gate.
 	msbOK := clean.MsbVersion != "" && VersionAtLeast(clean.MsbVersion, t.MinMsbVersion)
 	if !msbOK {
-		code := MicrosandboxCodeMSBVersionLow
-		reason := SanitizeReasonText("msb 版本 " + clean.MsbVersion + " 低于最低兼容版本 " + t.MinMsbVersion)
 		if clean.MsbVersion == "" {
-			if st.Checks.Runtime.Code == MicrosandboxCodeMSBMissing {
-				code = MicrosandboxCodeMSBMissing
-				reason = "未找到可执行的 msb CLI"
-			} else {
-				code = MicrosandboxCodeMSBVersionUnparsable
-				reason = "msb 版本为空或无法解析"
+			// Preserve explicit known failures (msb_missing / unhealthy). Unconfirmed
+			// checks (timeout, crash, unparseable) stay unknown and never claim missing.
+			if st.Checks.Runtime.Status != MicrosandboxCheckFail {
+				code := st.Checks.Runtime.Code
+				if code == "" || code == MicrosandboxCodeOK {
+					code = MicrosandboxCodeMSBVersionUnparsable
+				}
+				reason := st.Checks.Runtime.Reason
+				if reason == "" || code == MicrosandboxCodeMSBVersionUnparsable {
+					reason = "msb 版本为空或自检未完成，运行时未确认"
+				}
+				st.Checks.Runtime = MicrosandboxCheck{Status: MicrosandboxCheckUnknown, Code: code, Reason: SanitizeReasonText(reason)}
+			}
+		} else {
+			st.Checks.Runtime = MicrosandboxCheck{
+				Status: MicrosandboxCheckFail, Code: MicrosandboxCodeMSBVersionLow,
+				Reason: SanitizeReasonText("msb 版本 " + clean.MsbVersion + " 低于最低兼容版本 " + t.MinMsbVersion),
 			}
 		}
-		st.Checks.Runtime = MicrosandboxCheck{Status: MicrosandboxCheckFail, Code: code, Reason: reason}
 	}
 
 	items := []MicrosandboxCheck{st.Checks.KVM, st.Checks.Runtime, st.Checks.DockerBuild, st.Checks.RunnerVersion}
@@ -557,4 +572,22 @@ func AggregatePlatformMicrosandbox(nodes []MicrosandboxNodeObservation, t Micros
 		}
 	}
 	return st
+}
+
+var microsandboxTokenFallbackSeq atomic.Uint64
+
+// NewMicrosandboxToken returns a 64-hex-character random probe token. It is the
+// single implementation shared by RunnersRepo, httpapi and platform Engine.
+func NewMicrosandboxToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err == nil {
+		return hex.EncodeToString(b)
+	}
+	// Defensive fallback that still produces exactly 64 hex characters and never panics.
+	fb := sha256.Sum256([]byte(strings.Join([]string{
+		time.Now().UTC().Format(time.RFC3339Nano),
+		strconv.Itoa(os.Getpid()),
+		strconv.FormatUint(microsandboxTokenFallbackSeq.Add(1), 10),
+	}, ":")))
+	return hex.EncodeToString(fb[:])
 }

@@ -245,3 +245,29 @@ func TestMicrosandboxNodesForProjectPermissionsAndConsistency(t *testing.T) {
 		t.Fatalf("archived project error = %v", err)
 	}
 }
+
+func TestPlatformMicrosandboxPoolRequiredExcludesNonPoolWorkers(t *testing.T) {
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	e := New(s, nil)
+	e.ConfigureExecution("self-inst", "host", 30*time.Second, false)
+	e.ConfigureCloudRunnerPool(CloudRunnerPool{Label: "req-pool", Projects: []string{"proj-1"}, Required: true})
+
+	// A live non-pool worker is healthy for Microsandbox, but this project mandates cloud pool runners only.
+	rep := msbTestReport("b", "other-worker-inst", "0.8.7", domain.MicrosandboxChecks{})
+	if err := s.HeartbeatEngineInstance(repo.EngineInstance{InstanceID: "other-worker-inst", Role: "worker", MicrosandboxReport: rep}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	st := e.PlatformMicrosandboxNodes("proj-1")
+	if st.Ready || st.Contribution != 0 {
+		t.Fatalf("pool-required project must exclude non-pool local/worker nodes: %+v", st)
+	}
+	// Other project not requiring pool can use this worker.
+	st2 := e.PlatformMicrosandboxNodes("proj-other")
+	if !st2.Ready || st2.Contribution != 1 {
+		t.Fatalf("non-pool-required project should include ready worker: %+v", st2)
+	}
+}

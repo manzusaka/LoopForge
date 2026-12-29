@@ -2,8 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"runtime"
 	"strings"
 	"time"
@@ -31,14 +29,6 @@ func microsandboxThresholdsFromConfig(c config.MicrosandboxConfig) domain.Micros
 	return domain.MicrosandboxThresholds{MinRunnerVersion: c.MinRunnerVersion, MinMsbVersion: c.MinMsbVersion}
 }
 
-func newMicrosandboxBootID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return hex.EncodeToString([]byte(time.Now().UTC().Format(time.RFC3339Nano)))
-	}
-	return hex.EncodeToString(b)
-}
-
 // StartMicrosandboxProbe starts this platform execution process's local
 // scheduler once, using the shared internal/msbprobe implementation and the
 // centralized AGENTFLOW_MICROSANDBOX_* configuration.
@@ -55,7 +45,7 @@ func (e *Engine) StartMicrosandboxProbe(ctx context.Context) {
 		return
 	}
 	cfg := config.LoadMicrosandboxConfig()
-	bootID := newMicrosandboxBootID()
+	bootID := domain.NewMicrosandboxToken()
 	instanceID := e.instanceID
 	sched := msbprobe.NewScheduler(msbprobe.Config{
 		Interval: cfg.Interval, Timeout: cfg.Timeout,
@@ -129,18 +119,7 @@ func (e *Engine) platformMicrosandboxEntries(projectID string) []microsandboxPla
 		seenKeys[localKey] = struct{}{}
 		seenKeys["instance:"+selfInstanceID] = struct{}{}
 		rep := e.currentMicrosandboxReport()
-		osName, arch, rv := runtime.GOOS, runtime.GOARCH, domain.RunnerVersionMicrosandbox
-		if rep != nil {
-			if rep.OS != "" {
-				osName = rep.OS
-			}
-			if rep.Arch != "" {
-				arch = rep.Arch
-			}
-			if rep.RunnerVersion != "" {
-				rv = rep.RunnerVersion
-			}
-		}
+		osName, arch, rv := microsandboxReportHostFields(rep)
 		out = append(out, microsandboxPlatformEntry{
 			kind: MicrosandboxNodeKindPlatformLocal, instanceID: selfInstanceID,
 			obs: domain.MicrosandboxNodeObservation{
@@ -149,7 +128,7 @@ func (e *Engine) platformMicrosandboxEntries(projectID string) []microsandboxPla
 		})
 	}
 
-	if workers, err := e.repo.LiveEngineInstancesWithMicrosandbox(time.Now().UTC()); err == nil {
+	if workers, err := e.liveWorkersForScope(pool.Required && serves); err == nil {
 		for _, w := range workers {
 			if w.InstanceID == selfInstanceID {
 				// Self is represented by local memory cache (or excluded with local).
@@ -160,18 +139,7 @@ func (e *Engine) platformMicrosandboxEntries(projectID string) []microsandboxPla
 				continue
 			}
 			seenKeys[key] = struct{}{}
-			osName, arch, rv := runtime.GOOS, runtime.GOARCH, domain.RunnerVersionMicrosandbox
-			if w.MicrosandboxReport != nil {
-				if w.MicrosandboxReport.OS != "" {
-					osName = w.MicrosandboxReport.OS
-				}
-				if w.MicrosandboxReport.Arch != "" {
-					arch = w.MicrosandboxReport.Arch
-				}
-				if w.MicrosandboxReport.RunnerVersion != "" {
-					rv = w.MicrosandboxReport.RunnerVersion
-				}
-			}
+			osName, arch, rv := microsandboxReportHostFields(w.MicrosandboxReport)
 			out = append(out, microsandboxPlatformEntry{
 				kind: MicrosandboxNodeKindPlatformWorker, instanceID: w.InstanceID,
 				obs: domain.MicrosandboxNodeObservation{
@@ -181,6 +149,30 @@ func (e *Engine) platformMicrosandboxEntries(projectID string) []microsandboxPla
 		}
 	}
 	return out
+}
+
+func microsandboxReportHostFields(rep *domain.RunnerMicrosandboxReport) (string, string, string) {
+	osName, arch, rv := runtime.GOOS, runtime.GOARCH, domain.RunnerVersionMicrosandbox
+	if rep != nil {
+		if rep.OS != "" {
+			osName = rep.OS
+		}
+		if rep.Arch != "" {
+			arch = rep.Arch
+		}
+		if rep.RunnerVersion != "" {
+			rv = rep.RunnerVersion
+		}
+	}
+	return osName, arch, rv
+}
+
+func (e *Engine) liveWorkersForScope(poolRequiredHere bool) ([]repo.EngineInstance, error) {
+	if poolRequiredHere {
+		// Projects requiring the cloud pool exclude non-pool local/worker execution.
+		return nil, nil
+	}
+	return e.repo.LiveEngineInstancesWithMicrosandbox(time.Now().UTC())
 }
 
 // PlatformMicrosandboxNodes aggregates the current project-scope platform

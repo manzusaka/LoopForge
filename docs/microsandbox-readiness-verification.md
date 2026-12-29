@@ -48,27 +48,28 @@ MSBPROBE_REAL_CHECK=1 go test ./internal/msbprobe/ -run TestRealHostProbeEvidenc
 
 ## 3. AC-01～AC-11 自动化测试证据矩阵
 
-全部 `webtest` 套件共 744 项测试（743 通过、0 失败、1 跳过）。其余 Go 定向/单包结果见下表与第 4 节环境例外。
+全部 `webtest` 套件共 745 项测试（744 通过、0 失败、1 跳过）；`npm run coverage` 行覆盖率 **86.18% ≥ 85%**（通过）。
+全量 Go 测试在 `-coverpkg=agentflow/internal/...`（`-p=4`）下执行，失败项仅为第 4 节列出的基线环境测试，无任何新增回归；`scripts/coverage-go.sh` 计算全仓语句覆盖率 **85.11% ≥ 84.8%**（通过），其中 `internal/msbprobe` 87.9%、`internal/domain` 94.7%、`internal/config` 92.2%。
 
 | AC | 覆盖测试（文件 / 函数） | 结果 |
 | --- | --- | --- |
-| AC-01 达标/缺依赖/旧版/macOS/Windows/不支持架构/amd64 别名/arm64 | `internal/domain/runner_microsandbox_test.go`: `TestSupportedMicrosandboxHost`, `TestEvaluateMicrosandboxRules`; `internal/httpapi/runner_microsandbox_test.go`: `TestMicrosandboxHTTPAC01AC08PermissionsAndRedaction`; `webtest/tests/runner-microsandbox.test.mjs`: AC-01 用例 | 通过 |
+| AC-01 达标/缺依赖/旧版/macOS/Windows/不支持架构/amd64 别名/arm64 | `internal/domain/runner_microsandbox_test.go`: `TestSupportedMicrosandboxHost`, `TestEvaluateMicrosandboxRules`; `internal/httpapi/runner_microsandbox_test.go`: `TestMicrosandboxHTTPAC01AC08PermissionsAndRedaction`, `TestRunnerHeartbeatCodebuddyDefaultsToPersonalWithoutStoredAuthMode`（CodeBuddy 默认个人凭证回归保护）; `webtest/tests/runner-microsandbox.test.mjs`: AC-01 用例 | 通过 |
 | AC-02 启动 Docker / 升级 msb 或 Runner 后自动恢复、升级后仍缺依赖保持未就绪 | 真机 `TestRealHostProbeEvidence`（0.8.6 版本低 → 切换 0.8.7 自动恢复）；`TestMicrosandboxHTTPReadyImmediateRevokeRecoverAndOffline`（失败→通过恢复计数；伪造 ready=true 无效） | 通过（实机 msb 链路 + HTTP 集成） |
 | AC-03 KVM 缺失 / 设备存在无权限 / msb 缺失 / 版本过低 / libkrunfw 异常 | `internal/msbprobe/probe_test.go`: `TestProbeAC03AndAC04Classifications`, `parse_test.go`: `TestParseDoctorFailureGroups`；`/dev/kvm` 字面量保留与路径脱敏由 domain 脱敏测试断言 | 通过 |
 | AC-04 Docker 未启动 / 无权限 / 仅远程（DOCKER_HOST 或 ssh context）/ 构建不可用 / 导出不可用 | `internal/msbprobe/probe_test.go`: `TestProbeAC03AndAC04Classifications`；`probe_extra_test.go`: `TestDockerEdgeBranches` | 通过 |
 | AC-05 启动立即探测 / 周期 / 默认 60s、30s、15s / 慢探测不阻塞心跳 / 重复上报不改 probedAt | `scheduler_test.go`: `TestSchedulerImmediatePeriodicAndSingleFlight`; `internal/runner/microsandbox_daemon_test.go`: `TestDaemonSlowProbeDoesNotBlockHeartbeatLoop`; `internal/repo/runner_microsandbox_test.go`: `TestRunnerMicrosandboxPersistenceAndTokenRotation`; webtest 检查 15000 timer | 通过 |
 | AC-06 超时/失败/不可解析立即撤销（无 300s 宽限）与恢复 | `internal/httpapi/runner_microsandbox_test.go`: `TestMicrosandboxHTTPReadyImmediateRevokeRecoverAndOffline` | 通过 |
 | AC-07 离线保留历史不计数；重启 / 离线恢复后未新探测通过前不计数 | `TestRunnerMicrosandboxPersistenceAndTokenRotation`, `TestMicrosandboxHTTPReadyImmediateRevokeRecoverAndOffline`, `TestPlatformMicrosandboxScopeAndAggregation`, webtest AC-07 用例 | 通过 |
-| AC-08 旧版无上报 / 达标无结果 / 非 Linux 文案区分；检查更新权限；无额外检测按钮 | `TestMicrosandboxHTTPAC01AC08PermissionsAndRedaction`；webtest `AC-08 legacy vs qualified no result vs unsupported, upgrade permission and no manual recheck` | 通过 |
-| AC-09 平台 0/1/多台贡献 0/1/1，不跨节点拼接，范围外不参与，worker 租约过期排除 | `internal/domain/runner_microsandbox_test.go`: `TestAggregatePlatformMicrosandbox`; `internal/engine/microsandbox_readiness_test.go`: `TestPlatformMicrosandboxScopeAndAggregation`; `TestMicrosandboxHTTPPlatformCardContribution` | 通过 |
+| AC-08 旧版无上报 / 达标无结果 / 非 Linux 文案区分；检查更新权限；无额外检测按钮 | `TestMicrosandboxHTTPAC01AC08PermissionsAndRedaction`, `TestRunnerHeartbeatCodebuddyDefaultsToPersonalWithoutStoredAuthMode`（CodeBuddy 默认个人凭证回归保护）；webtest `AC-08 legacy vs qualified no result vs unsupported, upgrade permission and no manual recheck` | 通过 |
+| AC-09 平台 0/1/多台贡献 0/1/1，不跨节点拼接，范围外不参与，worker 租约过期排除 | `internal/domain/runner_microsandbox_test.go`: `TestAggregatePlatformMicrosandbox`; `internal/engine/microsandbox_readiness_test.go`: `TestPlatformMicrosandboxScopeAndAggregation`; `TestMicrosandboxHTTPPlatformCardContribution`；`TestPlatformMicrosandboxPoolRequiredExcludesNonPoolWorkers`（强制云端池项目排除非池本地/worker） | 通过 |
 | AC-10 个人与共享按授权计数、满载计入、auto 关闭不追加、同名不串诊断、viewer/非成员拒绝 | `internal/engine/microsandbox_readiness_test.go`: `TestMicrosandboxNodesForProjectPermissionsAndConsistency`; `internal/httpapi/runner_microsandbox_test.go`; webtest AC-10 用例 | 通过 |
-| AC-11 卡片位置/配色/悬停/脱敏/无重检按钮；Docker、轻量隔离、共享权限与心跳回归 | webtest AC-01/AC-11 与脱敏用例；`go test ./web/...` 通过；非所有者 `runnerMaintenance` 403；心跳/离线判定常量未改 | 通过（宿主环境既有 Chromium/个别 git 锁测试例外见第 4 节） |
+| AC-11 卡片位置/配色/悬停/脱敏/无重检按钮；Docker、轻量隔离、共享权限与心跳回归 | webtest AC-01/AC-11 与脱敏用例（含 `msb_version_unparseable` 中性未确认段、路径穿越 `/dev/kvm/../../etc/passwd` 清洗）；`go test ./web/...` 通过；非所有者 `runnerMaintenance` 403；心跳/离线判定常量未改 | 通过（宿主环境既有 Chromium/个别 git 锁测试例外见第 4 节） |
 
 ## 4. 已知环境与平台限制（如实记录，不计作通过）
 
 1. **Go `-race` 受阻**：容器宿主 `CGO_ENABLED=0` 且无 C 编译器/`stdio.h`（`/usr/libexec/gcc` 为空目录），`go test -race` 无法链接 `runtime/cgo`（报错 `cgo: C compiler "gcc" not found`）。已用常规并发压测与逻辑断言覆盖调度器单飞和 token 并发，未把 `-race` 标为通过。
 2. **基线即存在的环境相关失败（均在基线 `a2e927e` 同环境复跑确认同样失败）**：
-   - `internal/runner` `TestRunnerStartsPanelBrowserInRunSandbox`（全包其余用例通过）：宿主无 Chromium，`Agent 浏览器启动失败`。
+   - `internal/runner` `TestRunnerStartsPanelBrowserInRunSandbox` 与 `internal/httpapi` `TestMainBotBrowserStartsAndDrivesRunBrowser`（全包其余用例通过）：宿主无 Chromium，`Agent 浏览器启动失败`。
    - `internal/engine` `TestReconstructedRunEnvironmentCleansStaleAgentGitIndexLock`（全包其余用例通过）：测试预置的 `.git/index.lock` 未被清理。
    - `internal/gitwork` `TestCIncludesOutputOnFailure`、`TestDefaultWorkBranchMayStillBeCreated`：测试断言英文 `fatal`/`not a git repository`，宿主 Git 输出中文本地化错误（`致命错误`）且远端分支报错文案不同。
    - `internal/runtime` `TestRestoreProjectAgentGitIndexKeepsAlternatePathLock`、`RemovesStaleIndexLock`、`KeepsLiveIndexLock`、`TestProjectAgentGitIndexWaitsForBriefLiveLock`、`LockWaitStopsOnCancel`、`TestBwrapUsesCanonicalManagedPathWhenTemporarySymlinkIsHidden`：与宿主 Git index.lock 文案/行为及 bwrap 临时符号链接路径环境相关，基线同错。

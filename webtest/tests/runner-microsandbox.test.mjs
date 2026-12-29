@@ -211,3 +211,17 @@ test('AC-07 offline retains history and AC-11 hover redaction, timer and CSS tok
   }
   assert.match(css, /\.runner-msb-line/);
 });
+
+test('review Q7: msb version unparseable maps to neutral unknown segment, not red runtime error', async (t) => {
+  const msb = readyMsb({ state: 'not_ready', ready: false, msbVersion: '', reasonCode: 'msb_version_unparseable' });
+  msb.checks.runtime = { status: 'fail', code: 'msb_version_unparseable', reason: '版本无法解析' };
+  const app = await loadApp({ lang: 'zh' });
+  t.after(app.close);
+  const html = app.evaluate(`microsandboxReadinessLineHTML(${JSON.stringify(msb)}, {minRunnerVersion:'0.14.0'})`);
+  app.document.body.innerHTML = html;
+  const items = [...app.document.querySelectorAll('.runner-msb-item')];
+  const target = items.find(el => el.textContent.includes('msb'));
+  assert.ok(target, html);
+  assert.equal(target.dataset.state, 'unknown');
+  assert.doesNotMatch(target.textContent, /运行时异常/);
+});

@@ -384,7 +384,7 @@ function msbTimeText(value){
   if(!value||String(value).startsWith('0001-')||Number.isNaN(t.getTime()))return '';
   try{return t.toLocaleString();}catch{return t.toISOString()}
 }
-function msbRunnerMinLabel(min,runnerVersion){
+function msbRunnerMinLabel(min){
   const m=String(min||'').trim();
   if(m)return lfT(`需 Runner ≥ ${m}`,`Requires Runner ≥ ${m}`);
   return lfT('需升级 Runner 版本','Runner upgrade required');
@@ -392,6 +392,7 @@ function msbRunnerMinLabel(min,runnerVersion){
 function msbCheckSegment(kind,chk,msb){
   const status=String(chk?.status||'unknown');
   const code=String(chk?.code||'');
+  if(code==='msb_version_unparseable')return {label:lfT('msb 版本未确认','msb version unconfirmed'),state:'unknown'};
   if(status==='pass'){
     if(kind==='kvm')return {label:'Linux KVM',state:'pass'};
     if(kind==='runtime')return {label:`msb${msb?.msbVersion?' '+msb.msbVersion:''}`,state:'pass'};
@@ -424,7 +425,7 @@ function msbCheckSegment(kind,chk,msb){
     case 'docker_cli_missing':return {label:lfT('缺 Docker CLI','Missing Docker CLI'),state:'fail'};
     case 'docker_build_unavailable':return {label:lfT('Docker 构建不可用','Docker build unavailable'),state:'fail'};
     case 'docker_export_unavailable':return {label:lfT('Docker 导出不可用','Docker export unavailable'),state:'fail'};
-    case 'runner_version_low':return {label:msbRunnerMinLabel(msb?.minRunnerVersion,msb?.runnerVersion),state:'fail'};
+    case 'runner_version_low':return {label:msbRunnerMinLabel(msb?.minRunnerVersion),state:'fail'};
   }
   if(kind==='kvm')return {label:lfT('KVM 未通过','KVM failed'),state:'fail'};
   if(kind==='runtime')return {label:lfT('msb 运行时异常','msb runtime error'),state:'fail'};
@@ -494,7 +495,7 @@ function microsandboxReadinessLineHTML(msb,opts={}){
       msbCheckSegment('runtime',checks.runtime,viewForLabel),
       msbCheckSegment('dockerBuild',checks.dockerBuild,viewForLabel),
     ];
-    if(runnerLow)segments.push({label:msbRunnerMinLabel(min||'',view.runnerVersion),state:'fail'});
+    if(runnerLow)segments.push({label:msbRunnerMinLabel(min||''),state:'fail'});
     const reason=msbSafeTip(view.reason)||lfT('尚未收到有效 Microsandbox 探测结果','No valid Microsandbox probe result has been received yet');
     title=(view.awaitingReprobe?lfT('重启/恢复在线后需重新探测确认：','New probe required after restart/reconnect: '):'')+reason;
   }

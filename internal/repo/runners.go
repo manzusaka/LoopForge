@@ -192,7 +192,7 @@ func (r *RunnersRepo) PutRunner(v domain.Runner) error {
 // owner scope. A renewal cannot replace a row that changed after the lookup.
 func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 	if strings.TrimSpace(v.MicrosandboxProbeToken) == "" {
-		v.MicrosandboxProbeToken = newMicrosandboxProbeToken()
+		v.MicrosandboxProbeToken = domain.NewMicrosandboxToken()
 	}
 	values, err := runnerWriteValues(v)
 	if err != nil {
@@ -465,7 +465,7 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 			} else if mode := authModes[runtimes[i].Provider]; mode != "" {
 				runtimes[i].AuthMode = mode
 			} else if strings.EqualFold(runtimes[i].Provider, "codebuddy") {
-				runtimes[i].AuthMode = domain.RuntimeAuthLocal
+				runtimes[i].AuthMode = domain.RuntimeAuthPersonal
 			} else {
 				runtimes[i].AuthMode = domain.RuntimeAuthLocal
 			}

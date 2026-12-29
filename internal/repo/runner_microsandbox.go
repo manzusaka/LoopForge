@@ -1,8 +1,6 @@
 package repo
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"time"
 
@@ -12,22 +10,12 @@ import (
 
 const runnerOfflineThreshold = 90 * time.Second
 
-func newMicrosandboxProbeToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		// crypto/rand failure is unrecoverable; use time-based fallback entropy so
-		// the column remains non-empty rather than disabling heartbeat.
-		return hex.EncodeToString([]byte(time.Now().UTC().Format(time.RFC3339Nano)))[:64]
-	}
-	return hex.EncodeToString(b)
-}
-
 // applyMicrosandboxHeartbeat computes token rotation and report persistence
 // inside the caller's row-locked transaction. It never runs external commands.
 func (r *RunnersRepo) applyMicrosandboxHeartbeat(tx *gorm.DB, row runnerRow, report domain.RunnerHeartbeat, now time.Time, updates map[string]any) (string, error) {
 	currentToken := row.MicrosandboxProbeToken
 	if currentToken == "" {
-		currentToken = newMicrosandboxProbeToken()
+		currentToken = domain.NewMicrosandboxToken()
 		updates["microsandbox_probe_token"] = currentToken
 	}
 
@@ -43,7 +31,7 @@ func (r *RunnersRepo) applyMicrosandboxHeartbeat(tx *gorm.DB, row runnerRow, rep
 	offlineRecovery := row.Status != domain.RunnerStatusOnline || row.LastSeenAt == nil || row.LastSeenAt.Before(now.Add(-runnerOfflineThreshold))
 
 	if instanceChanged || offlineRecovery {
-		currentToken = newMicrosandboxProbeToken()
+		currentToken = domain.NewMicrosandboxToken()
 		updates["microsandbox_probe_token"] = currentToken
 		// Advance the remembered instance ID on the historical report copy while
 		// keeping its original probedAt and original report token. This preserves

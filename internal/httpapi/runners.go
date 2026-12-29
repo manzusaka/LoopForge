@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"agentflow/internal/config"
 	"agentflow/internal/domain"
 	"agentflow/internal/gitwork"
 	"agentflow/internal/repo"
@@ -316,7 +317,7 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 		platformMsb = &st
 		platform.Msb = platformMsb
 	}
-	msbCfg := loadMicrosandboxSettings()
+	msbCfg := config.LoadMicrosandboxConfig()
 	result := map[string]any{
 		"runnerId":       runner.ID,
 		"runner":         runnerViewForUser(runner, user.ID),
@@ -916,7 +917,7 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	runner.SessionExpiresAt = &expires
 	// Registration/renewal/restart rotates the probe token and clears any old
 	// success report; fresh readiness only counts after a new probe round.
-	probeToken := newMicrosandboxProbeToken()
+	probeToken := domain.NewMicrosandboxToken()
 	runner.MicrosandboxProbeToken = probeToken
 	runner.MicrosandboxReport = nil
 	if err := h.repo.RegisterRunner(runner, renew); err != nil {

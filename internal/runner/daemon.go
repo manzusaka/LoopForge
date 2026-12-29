@@ -226,10 +226,10 @@ func (d *Daemon) currentMicrosandboxProbeToken() string {
 // probeToken matches the server's current token. It never runs a probe.
 func (d *Daemon) microsandboxHeartbeatReport() *domain.RunnerMicrosandboxReport {
 	token := d.currentMicrosandboxProbeToken()
-	if token == "" || d.msbSched == nil {
+	if token == "" {
 		return nil
 	}
-	latest := d.msbSched.Latest()
+	latest := d.msbScheduler().Latest()
 	if latest == nil || latest.ProbeToken != token || latest.ProbedAt.IsZero() {
 		return nil
 	}

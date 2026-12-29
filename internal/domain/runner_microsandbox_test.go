@@ -204,3 +204,31 @@ func TestRunnerVersionConstantsUnchanged(t *testing.T) {
 		t.Fatalf("unexpected microsandbox thresholds: %s / %s", RunnerVersionMicrosandbox, MicrosandboxMinMsbVersion)
 	}
 }
+
+func TestEvaluateUnknownRuntimeWithEmptyMsbVersionStaysUnknown(t *testing.T) {
+	now := time.Now().UTC()
+	rep := &RunnerMicrosandboxReport{
+		ProbeToken: "t1", ProbedAt: now, OS: "linux", Arch: "amd64", RunnerVersion: "0.14.0", MsbVersion: "",
+		Checks: MicrosandboxChecks{
+			KVM:           MicrosandboxCheck{Status: "pass", Code: "ok"},
+			Runtime:       MicrosandboxCheck{Status: "unknown", Code: "msb_doctor_timeout", Reason: "msb doctor 自检超时"},
+			DockerBuild:   MicrosandboxCheck{Status: "pass", Code: "ok"},
+			RunnerVersion: MicrosandboxCheck{Status: "pass", Code: "ok"},
+		},
+	}
+	st := EvaluateNodeMicrosandbox("linux", "amd64", "0.14.0", true, rep, "t1", MicrosandboxThresholds{MinRunnerVersion: "0.14.0", MinMsbVersion: "0.8.7"})
+	if st.Ready || st.Checks.Runtime.Status != MicrosandboxCheckUnknown || st.Checks.Runtime.Code == MicrosandboxCodeMSBVersionLow {
+		t.Fatalf("unconfirmed doctor timeout with empty msbVersion must stay unknown: %+v", st.Checks.Runtime)
+	}
+}
+
+func TestNewMicrosandboxTokenUniqueAndWellFormed(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 16; i++ {
+		tok := NewMicrosandboxToken()
+		if len(tok) != 64 || seen[tok] {
+			t.Fatalf("bad or duplicate token %q", tok)
+		}
+		seen[tok] = true
+	}
+}

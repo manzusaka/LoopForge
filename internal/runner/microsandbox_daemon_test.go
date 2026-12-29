@@ -144,7 +144,9 @@ func TestDaemonSlowProbeDoesNotBlockHeartbeatLoop(t *testing.T) {
 	})
 	tok := "tok-slow"
 	d.probeToken.Store(&tok)
+	d.msbCfgMu.Lock()
 	d.msbCfg.ProbeToken = tok
+	d.msbCfgMu.Unlock()
 	d.msbSched.UpdateConfig(msbprobe.Config{Interval: time.Hour, Timeout: time.Second, ProbeToken: "tok-slow"})
 
 	ctx, cancel := context.WithCancel(context.Background())

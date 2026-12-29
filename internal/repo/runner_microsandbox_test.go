@@ -168,8 +168,7 @@ func TestEngineInstanceMicrosandboxHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	now := time.Now().UTC()
-	rep := msbPassReport("boot-1", "boot-1", now, true)
+	rep := msbPassReport("boot-1", "boot-1", time.Now().UTC(), true)
 	if err := s.HeartbeatEngineInstance(EngineInstance{InstanceID: "w1", Role: "worker", ControlURL: "http://127.0.0.1:1", MicrosandboxReport: rep}, 30*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -185,11 +184,6 @@ func TestEngineInstanceMicrosandboxHeartbeat(t *testing.T) {
 	if len(live) != 1 || live[0].MicrosandboxReport != nil {
 		t.Fatalf("nil restart report did not clear old success: %+v", live)
 	}
-	// Expired lease and non-worker roles excluded.
-	if err := s.HeartbeatEngineInstance(EngineInstance{InstanceID: "w2", Role: "worker", MicrosandboxReport: rep}, -time.Second); err == nil {
-		// ttl <= 0 rejected by existing contract; insert directly expired row instead.
-	}
-	_ = now
 }
 
 func TestMySQLRunnerMicrosandboxJSONAndLocking(t *testing.T) {
@@ -204,11 +198,10 @@ func TestMySQLRunnerMicrosandboxJSONAndLocking(t *testing.T) {
 	defer s.Close()
 	id := "msb-mysql-" + fmt.Sprintf("%d", time.Now().UnixNano())
 	defer s.DB.Where("id = ?", id).Delete(&runnerRow{})
-	now := time.Now().UTC()
-	if err := s.RegisterRunner(domain.Runner{ID: id, Name: "mysql-msb", OS: "linux", Arch: "amd64", RunnerVersion: "0.14.0", Status: domain.RunnerStatusOnline, MaxConcurrency: 1, LastSeenAt: &now, MicrosandboxProbeToken: "tok-init"}, false); err != nil {
+	if err := s.RegisterRunner(domain.Runner{ID: id, Name: "mysql-msb", OS: "linux", Arch: "amd64", RunnerVersion: "0.14.0", Status: domain.RunnerStatusOnline, MaxConcurrency: 1, LastSeenAt: func() *time.Time { t := time.Now().UTC(); return &t }(), MicrosandboxProbeToken: "tok-init"}, false); err != nil {
 		t.Fatal(err)
 	}
-	tok, _ := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-init", "inst-a", now, true)}, now.Add(time.Second), now.Add(time.Hour))
+	tok, _ := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-init", "inst-a", time.Now().UTC(), true)}, time.Now().UTC().Add(time.Second), time.Now().UTC().Add(time.Hour))
 	if tok != "tok-init" {
 		t.Fatalf("token = %s", tok)
 	}
@@ -218,14 +211,14 @@ func TestMySQLRunnerMicrosandboxJSONAndLocking(t *testing.T) {
 		wg.Add(2)
 		go func(i int) {
 			defer wg.Done()
-			_, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-init", "inst-a", now.Add(time.Duration(2+i)*time.Second), true)}, now.Add(time.Duration(10+i)*time.Second), now.Add(time.Hour))
+			_, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-init", "inst-a", time.Now().UTC().Add(time.Duration(2+i)*time.Second), true)}, time.Now().UTC().Add(time.Duration(10+i)*time.Second), time.Now().UTC().Add(time.Hour))
 			if err != nil {
 				t.Errorf("heartbeat current token failed: %v", err)
 			}
 		}(i)
 		go func() {
 			defer wg.Done()
-			_, _ = s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-stale", "inst-a", now.Add(time.Hour), false)}, now.Add(20*time.Second), now.Add(time.Hour))
+			_, _ = s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-a", Microsandbox: msbPassReport("tok-stale", "inst-a", time.Now().UTC().Add(time.Hour), false)}, time.Now().UTC().Add(20*time.Second), time.Now().UTC().Add(time.Hour))
 		}()
 	}
 	wg.Wait()
@@ -234,16 +227,36 @@ func TestMySQLRunnerMicrosandboxJSONAndLocking(t *testing.T) {
 		t.Fatalf("MySQL JSON report corrupted: %+v", got)
 	}
 	// Rotate via new instance ID and persist a new-token report under FOR UPDATE row lock.
-	newTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b"}, now.Add(40*time.Second), now.Add(time.Hour))
+	newTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b"}, time.Now().UTC().Add(40*time.Second), time.Now().UTC().Add(time.Hour))
 	if err != nil || newTok == "tok-init" {
 		t.Fatalf("expected token rotation, got %q err=%v", newTok, err)
 	}
-	finalTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b", Microsandbox: msbPassReport(newTok, "inst-b", now.Add(45*time.Second), true)}, now.Add(50*time.Second), now.Add(time.Hour))
+	finalTok, err := s.RunnerHeartbeat(id, domain.RunnerHeartbeat{InstanceID: "inst-b", Microsandbox: msbPassReport(newTok, "inst-b", time.Now().UTC().Add(45*time.Second), true)}, time.Now().UTC().Add(50*time.Second), time.Now().UTC().Add(time.Hour))
 	if err != nil || finalTok != newTok {
 		t.Fatalf("final heartbeat err=%v tok=%s", err, finalTok)
 	}
 	finalRow, _ := s.Runner(id)
-	if finalRow.MicrosandboxReport == nil || !finalRow.MicrosandboxReport.Ready || finalRow.MicrosandboxReport.InstanceID != "inst-b" || !finalRow.MicrosandboxReport.ProbedAt.Equal(now.Add(45*time.Second)) {
+	if finalRow.MicrosandboxReport == nil || !finalRow.MicrosandboxReport.Ready || finalRow.MicrosandboxReport.InstanceID != "inst-b" || !finalRow.MicrosandboxReport.ProbedAt.Equal(time.Now().UTC().Add(45*time.Second)) {
 		t.Fatalf("final report mismatch: %+v", finalRow.MicrosandboxReport)
+	}
+}
+
+func TestRunnerHeartbeatCodebuddyDefaultsToPersonalWithoutStoredAuthMode(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UTC()
+	if err := s.PutRunner(domain.Runner{ID: "r-cb-default", OwnerUserID: 1, OS: "linux", Arch: "amd64", RunnerVersion: "0.14.0", Status: domain.RunnerStatusOnline, MaxConcurrency: 1,
+		Runtimes: []domain.RunnerRuntime{{Provider: "codebuddy", Status: domain.RuntimeStatusOnline, AuthMode: ""}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunnerHeartbeat("r-cb-default", domain.RunnerHeartbeat{Runtimes: []domain.RunnerRuntime{{Provider: "codebuddy", Status: domain.RuntimeStatusOnline, AuthMode: ""}}}, now.Add(time.Second), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Runner("r-cb-default")
+	if len(got.Runtimes) != 1 || got.Runtimes[0].AuthMode != domain.RuntimeAuthPersonal {
+		t.Fatalf("codebuddy default AuthMode = %+v, want personal", got.Runtimes)
 	}
 }
