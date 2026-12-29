@@ -1,19 +1,23 @@
 package repo
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
 	"gorm.io/gorm/clause"
+
+	"agentflow/internal/domain"
 )
 
 // EngineInstance is a live api/worker process that can receive run-control
 // interrupts. The row expires if heartbeats stop, same idea as a run lease.
 type EngineInstance struct {
-	InstanceID    string
-	Role          string
-	ControlURL    string
-	WorkspaceHost string
+	InstanceID         string
+	Role               string
+	ControlURL         string
+	WorkspaceHost      string
+	MicrosandboxReport *domain.RunnerMicrosandboxReport
 }
 
 // EngineInstancesRepo stores advertised worker interrupt URLs.
@@ -35,10 +39,43 @@ func (r *EngineInstancesRepo) HeartbeatEngineInstance(inst EngineInstance, ttl t
 		HeartbeatAt:   now,
 		LeaseUntil:    now.Add(ttl),
 	}
+	assignCols := []string{"role", "control_url", "workspace_host", "heartbeat_at", "lease_until"}
+	if inst.MicrosandboxReport == nil {
+		// nil report (e.g. process restart first beat) clears old success record.
+		row.MicrosandboxReport = nil
+		assignCols = append(assignCols, "microsandbox_report")
+	} else if raw, err := json.Marshal(inst.MicrosandboxReport); err == nil {
+		row.MicrosandboxReport = raw
+		assignCols = append(assignCols, "microsandbox_report")
+	}
 	return r.DB.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "instance_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"role", "control_url", "workspace_host", "heartbeat_at", "lease_until"}),
+		DoUpdates: clause.AssignmentColumns(assignCols),
 	}).Create(&row).Error
+}
+
+// LiveEngineInstancesWithMicrosandbox returns unexpired worker/all instances
+// together with their latest persisted Microsandbox report (if any).
+func (r *EngineInstancesRepo) LiveEngineInstancesWithMicrosandbox(now time.Time) ([]EngineInstance, error) {
+	var rows []engineInstanceRow
+	err := r.DB.Where("lease_until > ? AND role IN ?", now.UTC(), []string{"worker", "all"}).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]EngineInstance, 0, len(rows))
+	for _, row := range rows {
+		inst := EngineInstance{
+			InstanceID: row.InstanceID, Role: row.Role, ControlURL: row.ControlURL, WorkspaceHost: row.WorkspaceHost,
+		}
+		if len(row.MicrosandboxReport) > 0 {
+			var rep domain.RunnerMicrosandboxReport
+			if json.Unmarshal(row.MicrosandboxReport, &rep) == nil {
+				inst.MicrosandboxReport = &rep
+			}
+		}
+		out = append(out, inst)
+	}
+	return out, nil
 }
 
 func (r *EngineInstancesRepo) DeleteEngineInstance(instanceID string) error {

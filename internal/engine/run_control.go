@@ -201,6 +201,7 @@ func (e *Engine) heartbeatInstance() {
 	}
 	if err := e.repo.HeartbeatEngineInstance(repo.EngineInstance{
 		InstanceID: id, Role: role, ControlURL: controlURL, WorkspaceHost: host,
+		MicrosandboxReport: e.currentMicrosandboxReport(),
 	}, ttl); err != nil {
 		log.Printf("engine instance heartbeat: %v", err)
 	}

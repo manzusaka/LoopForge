@@ -3379,3 +3379,16 @@ html[data-theme="dark"] #runnersView .runner-runtime-icon:is(.codex,.claude-code
 @media(prefers-reduced-motion:reduce){
   .run-kb-item,.run-kb-cite{transition:none}
 }
+
+/* FR-004 Microsandbox compact readiness line */
+#runnersView .runner-msb-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--rv-muted)}
+#runnersView .runner-platform-card .runner-msb-line{margin-top:4px}
+#runnersView .runner-msb-summary{font-weight:500}
+#runnersView .runner-msb-line[data-tone="success"] .runner-msb-summary{color:var(--hui-success);font-weight:600}
+#runnersView .runner-msb-line[data-tone="warn"] .runner-msb-summary{color:var(--hui-warn)}
+#runnersView .runner-msb-line[data-tone="neutral"] .runner-msb-summary{color:var(--hui-muted)}
+#runnersView .runner-msb-host{color:var(--rv-muted)}
+#runnersView .runner-msb-item[data-state="pass"]{color:var(--rv-text)}
+#runnersView .runner-msb-item[data-state="fail"]{color:var(--hui-error)}
+#runnersView .runner-msb-item[data-state="unknown"]{color:var(--hui-muted)}
+#runnersView .runner-msb-sep{color:var(--hui-muted)}

@@ -96,6 +96,9 @@ async function refreshRunners(silent){
     state.cloudPool=def?.cloudPool||null;
     state.minRunnerVersion=def?.minRunnerVersion||'';
     state.minPrivilegedSandboxRunnerVersion=def?.minPrivilegedSandboxRunnerVersion||'';
+    state.minMicrosandboxRunnerVersion=def?.minMicrosandboxRunnerVersion||'';
+    state.minMicrosandboxMsbVersion=def?.minMicrosandboxMsbVersion||'';
+    state.microsandboxAutoAssign=def?.microsandboxAutoAssign||null;
     renderRunnersView();
   }catch(e){if(!silent)toast(e.message)}
 }
@@ -360,6 +363,147 @@ async function loadProjectRunnerOptions(select,projectId,selected,inheritedLabel
 function platformRunnerLabel(){
   return lfT('平台执行机器（云端）','Platform runner (cloud)');
 }
+
+function msbSafeTip(text){
+  let s=String(text??'');
+  s=s.replace(/\u001b\[[0-9;]*[A-Za-z]/g,'');
+  s=s.replaceAll('/dev/kvm','__KVM_DEV__');
+  s=s.replace(/(?:https?|tcp|ssh):\/\/[^\s/@]+@/gi,'');
+  s=s.replace(/MSB_HOME\s*=\s*\S+/gi,' ').replace(/\bMSB_HOME\b/g,' ');
+  s=s.replace(/(?:[A-Za-z]:\\|\\\\)[^\s]+/g,' ');
+  s=s.replace(/\/(?:[^\s/，。；;：:、()"'\[\]]+\/)+[^\s/，。；;：:、()"'\[\]]*/g,' ');
+  s=s.replace(/(?:\.\.\/)+[^\s，。；;]+/g,' ');
+  s=s.replace(/(?:^|[\s(（=:：])\/(?:[^\s/，。；;：:、()"'\[\]]+)/g,' ');
+  s=s.replace(/(?:afr|ghp|gho|ghs)_[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{6,}/g,'[redacted]');
+  s=s.replace(/(token|api[_-]?key|password|secret)\s*[:=]\s*\S+/gi,'$1=[redacted]');
+  s=s.replace(/[\x00-\x1f\x7f-\x9f]/g,' ').replace(/\s+/g,' ').trim().replaceAll('__KVM_DEV__','/dev/kvm');
+  return [...s].slice(0,240).join('');
+}
+function msbTimeText(value){
+  const t=new Date(value);
+  if(!value||String(value).startsWith('0001-')||Number.isNaN(t.getTime()))return '';
+  try{return t.toLocaleString();}catch{return t.toISOString()}
+}
+function msbRunnerMinLabel(min,runnerVersion){
+  const m=String(min||'').trim();
+  if(m)return lfT(`需 Runner ≥ ${m}`,`Requires Runner ≥ ${m}`);
+  return lfT('需升级 Runner 版本','Runner upgrade required');
+}
+function msbCheckSegment(kind,chk,msb){
+  const status=String(chk?.status||'unknown');
+  const code=String(chk?.code||'');
+  if(status==='pass'){
+    if(kind==='kvm')return {label:'Linux KVM',state:'pass'};
+    if(kind==='runtime')return {label:`msb${msb?.msbVersion?' '+msb.msbVersion:''}`,state:'pass'};
+    if(kind==='dockerBuild')return {label:lfT('Docker 构建','Docker build'),state:'pass'};
+    return {label:lfT('Runner 版本达标','Runner version OK'),state:'pass'};
+  }
+  if(status==='unknown'){
+    if(kind==='kvm')return {label:lfT('KVM 未确认','KVM unconfirmed'),state:'unknown'};
+    if(kind==='runtime'){
+      if(code==='msb_doctor_timeout')return {label:lfT('msb 自检超时','msb check timed out'),state:'unknown'};
+      if(code==='msb_version_unparseable')return {label:lfT('msb 版本未确认','msb version unconfirmed'),state:'unknown'};
+      return {label:lfT('msb 未确认','msb unconfirmed'),state:'unknown'};
+    }
+    if(kind==='dockerBuild'){
+      if(code==='docker_check_timeout'||code==='docker_probe_timeout')return {label:lfT('Docker 探测超时','Docker probe timed out'),state:'unknown'};
+      return {label:lfT('Docker 构建未确认','Docker build unconfirmed'),state:'unknown'};
+    }
+    return {label:lfT('Runner 未确认','Runner unconfirmed'),state:'unknown'};
+  }
+  switch(code){
+    case 'kvm_missing':return {label:lfT('缺 Linux KVM','Missing Linux KVM'),state:'fail'};
+    case 'kvm_permission':return {label:lfT('KVM 权限不足','Insufficient KVM permission'),state:'fail'};
+    case 'kvm_unavailable':return {label:lfT('KVM 不可用','KVM unavailable'),state:'fail'};
+    case 'msb_missing':return {label:lfT('缺 msb','Missing msb'),state:'fail'};
+    case 'msb_version_low':return {label:lfT('msb 版本过低','msb version too low'),state:'fail'};
+    case 'msb_runtime_unhealthy':return {label:lfT('msb 运行时异常','msb runtime error'),state:'fail'};
+    case 'docker_remote_only':return {label:lfT('仅远程 Docker','Remote Docker only'),state:'fail'};
+    case 'docker_daemon_stopped':return {label:lfT('Docker 未启动','Docker not running'),state:'fail'};
+    case 'docker_permission_denied':return {label:lfT('Docker 权限不足','Insufficient Docker permission'),state:'fail'};
+    case 'docker_cli_missing':return {label:lfT('缺 Docker CLI','Missing Docker CLI'),state:'fail'};
+    case 'docker_build_unavailable':return {label:lfT('Docker 构建不可用','Docker build unavailable'),state:'fail'};
+    case 'docker_export_unavailable':return {label:lfT('Docker 导出不可用','Docker export unavailable'),state:'fail'};
+    case 'runner_version_low':return {label:msbRunnerMinLabel(msb?.minRunnerVersion,msb?.runnerVersion),state:'fail'};
+  }
+  if(kind==='kvm')return {label:lfT('KVM 未通过','KVM failed'),state:'fail'};
+  if(kind==='runtime')return {label:lfT('msb 运行时异常','msb runtime error'),state:'fail'};
+  if(kind==='dockerBuild')return {label:lfT('Docker 构建不可用','Docker build unavailable'),state:'fail'};
+  return {label:msbRunnerMinLabel(msb?.minRunnerVersion),state:'fail'};
+}
+function microsandboxReadinessLineHTML(msb,opts={}){
+  const platform=!!opts.platform;
+  const minRunner=opts.minRunnerVersion||'';
+  let view=msb&&typeof msb==='object'?msb:null;
+  if(!view){
+    const nonLinux=opts.os&&String(opts.os).toLowerCase()!=='linux';
+    view=nonLinux
+      ?{state:'unsupported',supported:false,ready:false,online:true,reason:''}
+      :{state:'not_ready',supported:true,online:true,legacy:false,reason:lfT('尚未收到有效 Microsandbox 探测结果','No valid Microsandbox probe result has been received yet'),checks:{}};
+  }
+  const state=String(view.state||'not_ready');
+  const hasHistory=!!(view.checks&&(view.checks.kvm||view.checks.runtime||view.checks.dockerBuild))&&!view.legacy;
+  const min=String(minRunner||'');
+  const viewForLabel=Object.assign({},view,{minRunnerVersion:min});
+  const sep='<span class="runner-msb-sep" aria-hidden="true"> · </span>';
+  let tone='warn',summary='',segments=[],title='';
+  const runnerLow=view.checks?.runnerVersion?.status==='fail'||view.checks?.runnerVersion?.code==='runner_version_low';
+  if(state==='unsupported'||view.supported===false){
+    tone='neutral';
+    summary=lfT('Microsandbox（不支持 · 仅限 Linux KVM）','Microsandbox (unsupported · Linux KVM only)');
+    segments=[];
+    title=msbSafeTip(view.reason)||lfT('仅支持开启 KVM 的 Linux（x86_64 / arm64）执行机器','Only Linux (x86_64 / arm64) runners with KVM are supported');
+  }else if(state==='offline'||(!view.online&&state!=='ready')){
+    tone='neutral';
+    summary=lfT('Microsandbox（离线）','Microsandbox (offline)');
+    if(hasHistory){
+      segments=[msbCheckSegment('kvm',view.checks.kvm,viewForLabel),msbCheckSegment('runtime',view.checks.runtime,viewForLabel),msbCheckSegment('dockerBuild',view.checks.dockerBuild,viewForLabel)];
+      if(runnerLow)segments.push({label:msbRunnerMinLabel(min),state:'fail'});
+    }else{
+      segments=[{label:lfT('离线机器不参与就绪计数','Offline runners are excluded from ready counts'),state:'unknown'}];
+    }
+    const pt=msbTimeText(view.probedAt);
+    title=lfT('机器离线，不计入 Microsandbox 在线就绪数量','Runner is offline and excluded from Microsandbox ready counts')
+      +(pt?lfT(`；上次探测时间：${pt}`,`; last probe: ${pt}`):'')
+      +(view.reason?lfT(`；${msbSafeTip(view.reason)}`,`; ${msbSafeTip(view.reason)}`):'');
+  }else if(view.legacy){
+    tone='warn';
+    summary=lfT('Microsandbox（未就绪）','Microsandbox (not ready)');
+    segments=[
+      {label:lfT('Linux KVM 未确认','Linux KVM unconfirmed'),state:'unknown'},
+      {label:lfT('msb 未确认','msb unconfirmed'),state:'unknown'},
+      {label:lfT('Docker 未确认','Docker unconfirmed'),state:'unknown'},
+    ];
+    if(runnerLow||min)segments.push({label:msbRunnerMinLabel(min),state:'fail'});
+    const minText=min||view.runnerVersion||'';
+    title=opts.canManageUpgrade
+      ?lfT(`当前 Runner 未上报 Microsandbox 探测，需升级至 ${minText} 及以上；在线时可使用右上角「检查更新」（Runner < 0.10.2 请在机器上按原方式升级），升级后须等待新探测通过`,`This Runner has not reported Microsandbox probes and requires version ${minText} or later. Use "Check for updates" at the top right when online (runners below 0.10.2 must be upgraded locally). After upgrading, a new probe must pass.`)
+      :lfT(`当前 Runner 未上报 Microsandbox 探测，请联系机器所有者升级 Runner 至 ${minText} 及以上`,`This Runner has not reported Microsandbox probes. Contact the machine owner to upgrade Runner to ${minText} or later.`);
+  }else if(state==='ready'&&view.ready){
+    tone='success';
+    summary=lfT('Microsandbox（已就绪）','Microsandbox (ready)');
+    segments=[msbCheckSegment('kvm',view.checks?.kvm,viewForLabel),msbCheckSegment('runtime',view.checks?.runtime,viewForLabel),msbCheckSegment('dockerBuild',view.checks?.dockerBuild,viewForLabel)];
+    const pt=msbTimeText(view.probedAt);
+    title=(platform?lfT('范围内在线平台节点已满足全部四项；展示同一台节点诊断。','An online platform runner in scope passed all four checks. Showing one runner\'s diagnosis. '):'')+lfT('四项检查全部通过','All four checks passed')+(pt?lfT(`；最近探测时间：${pt}`,`; last probe: ${pt}`):'');
+  }else{
+    tone='warn';
+    summary=lfT('Microsandbox（未就绪）','Microsandbox (not ready)');
+    const checks=view.checks||{};
+    segments=[
+      msbCheckSegment('kvm',checks.kvm,viewForLabel),
+      msbCheckSegment('runtime',checks.runtime,viewForLabel),
+      msbCheckSegment('dockerBuild',checks.dockerBuild,viewForLabel),
+    ];
+    if(runnerLow)segments.push({label:msbRunnerMinLabel(min||'',view.runnerVersion),state:'fail'});
+    const reason=msbSafeTip(view.reason)||lfT('尚未收到有效 Microsandbox 探测结果','No valid Microsandbox probe result has been received yet');
+    title=(view.awaitingReprobe?lfT('重启/恢复在线后需重新探测确认：','New probe required after restart/reconnect: '):'')+reason;
+  }
+  const hostPrefix=platform&&view.os?`<span class="runner-msb-host">${escapeHTML(view.os)}${view.arch?' · '+escapeHTML(view.arch):''}</span>${sep}`:'';
+  const summaryHTML=`<span class="runner-msb-summary">${escapeHTML(summary)}</span>`;
+  const segHTML=segments.map(seg=>`<span class="runner-msb-item" data-state="${seg.state}">${escapeHTML(seg.label)}</span>`).join(sep);
+  return `<div class="runner-msb-line" data-msb-state="${escapeHTML(state)}" data-tone="${tone}" title="${escapeHTML(title)}">${hostPrefix}${summaryHTML}${segHTML?sep+segHTML:''}</div>`;
+}
+
 function platformRunnerCardHTML(runner,isDefault,canSetDefault){
   const name=escapeHTML(platformRunnerLabel());
   const limit=runner.canEditLimit?runnerRunLimitHTML(runner,true):`<span class="runner-limit-label">${runnerConcurrencyLabel(runner)}</span>`;
@@ -368,6 +512,7 @@ function platformRunnerCardHTML(runner,isDefault,canSetDefault){
       <span class="runner-machine-icon" aria-hidden="true">${huiIcon('server')}</span>
       <div class="runner-card-title">
         <div class="runner-card-name"><b title="${name}">${name}</b><span class="runner-tag">${lfT('平台自带','Built-in')}</span>${isDefault?`<span class="runner-tag default">${lfT('此项目默认','Project default')}</span>`:''}</div>
+        ${microsandboxReadinessLineHTML(runner.msb,{platform:true,canManageUpgrade:canSetDefault,minRunnerVersion:state.minMicrosandboxRunnerVersion})}
         ${runnerLoadHTML(runner)}
       </div>
     </div>
@@ -459,6 +604,10 @@ function renderRunnersView(){
     if(projectMode==='auto'){
       const usable=runners.filter(r=>r.canUseInProject&&!runnerDefaultBlocker(r)).length+(platform?.status==='online'?1:0);
       text=lfT(`此项目 LOOP 自动分配 · ${usable} 台在线机器可用`,`Project LOOPs auto-assigned · ${usable} online ${usable===1?'runner':'runners'} available`);
+      if(state.microsandboxAutoAssign&&state.microsandboxAutoAssign.enabled!==false){
+        const msbReady=Math.max(0,Number(state.microsandboxAutoAssign.readyCount)||0);
+        text+=lfT(` · ${msbReady} 台 Microsandbox 就绪`,` · ${msbReady} Microsandbox ready`);
+      }
       warn=usable===0;
     }else if(projectMode==='platform'){
       text=`${lfT('此项目默认','Project default')} · ${platformRunnerLabel()}`;
@@ -521,12 +670,13 @@ function renderRunnersView(){
       isProjectDefault?'<button class="button ghost small" type="button" data-set-project-default="">清除项目默认</button>':'',
       canSetProjectDefault?`<button class="button hui-btn-soft small" type="button" ${defaultBlocker?`disabled title="${escapeHTML(defaultBlocker)}"`:''} data-set-project-default="${escapeHTML(r.id)}">设为项目默认</button>`:''
     ].filter(Boolean).join('');
-    return `<article class="runner-card panel ${isDefault?'is-default':''}">
+    return `<article class="runner-card panel ${isDefault?'is-default':''}" data-runner-id="${escapeHTML(r.id)}">
       <div class="runner-card-head">
         <span class="runner-machine-icon" aria-hidden="true">${huiIcon('monitor')}</span>
         <div class="runner-card-title">
           <div class="runner-card-name"><span class="runner-card-name-line"><b title="${name}" data-i18n-data>${name}</b>${rename}</span>${isProjectDefault?`<span class="runner-tag default">${lfT('此项目默认','Project default')}</span>`:isPersonalDefault?`<span class="runner-tag default">${lfT('个人默认','Personal default')}</span>`:''}${shared?`<span class="runner-tag">${lfT('项目共享','Shared with project')}</span>`:''}</div>
           <small>${escapeHTML(osLabel)} · ${escapeHTML(r.arch||'?')} · Runner ${escapeHTML(r.runnerVersion||lfT('未知','unknown'))}</small>
+          ${microsandboxReadinessLineHTML(r.msb,{platform:false,canManageUpgrade:own(r),minRunnerVersion:state.minMicrosandboxRunnerVersion})}
           ${runnerLoadHTML(r)}
         </div>
         <div class="runner-head-actions">${runnerStatusLabel(r.status,r.lastSeenAt)}${shared?'':`<button class="button ghost runner-check-update" type="button" data-runner-check-update="${escapeHTML(r.id)}" ${r.status!=='online'?'disabled':checking?'aria-disabled="true"':''}>${huiIcon(checking?'arc-spinner':'refresh')}${checking?lfT('处理中…','Working…'):lfT('检查更新','Check for updates')}</button>`}</div>

@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/gitwork"
 	"agentflow/internal/locale"
+	"agentflow/internal/msbprobe"
 	"agentflow/internal/preview"
 	"agentflow/internal/procwatch"
 	"agentflow/internal/runtime"
@@ -67,6 +70,11 @@ type Daemon struct {
 	workspaceGates       sync.Map // run ID -> *sync.RWMutex; fences manual writes locally
 	workspaceRequests    runtime.WorkspaceRequestSlots
 	workspaceRoots       *workspaceRoots
+	instanceID           string
+	msbSched             *msbprobe.Scheduler
+	msbCfgMu             sync.Mutex
+	msbCfg               domain.RunnerMicrosandboxProbeConfig
+	probeToken           atomic.Pointer[string]
 }
 
 type Config struct {
@@ -152,9 +160,20 @@ func New(cfg Config) (*Daemon, error) {
 	if err := runtime.SetRepositoryCacheRoot(cfg.DefaultWorkspaceRoot); err != nil {
 		log.Printf("repository cache disabled: %v", err)
 	}
+	instanceID := newRunnerInstanceID()
+	initialProbeCfg := domain.RunnerMicrosandboxProbeConfig{
+		IntervalSeconds: 60, TimeoutSeconds: 30,
+		MinRunnerVersion: domain.RunnerVersionMicrosandbox, MinMsbVersion: domain.MicrosandboxMinMsbVersion,
+	}
 	d := &Daemon{cfg: cfg, client: NewClient(cfg.ServerURL), executor: runtime.NewExecutorRunner(),
 		controls: map[string]chan string{}, pendingControls: map[string]string{}, heartbeatWake: make(chan struct{}, 1),
-		workspaceRoots: roots}
+		workspaceRoots: roots, instanceID: instanceID, msbCfg: initialProbeCfg}
+	d.msbSched = msbprobe.NewScheduler(msbprobe.Config{
+		Interval:         time.Duration(initialProbeCfg.IntervalSeconds) * time.Second,
+		Timeout:          time.Duration(initialProbeCfg.TimeoutSeconds) * time.Second,
+		MinRunnerVersion: initialProbeCfg.MinRunnerVersion, MinMsbVersion: initialProbeCfg.MinMsbVersion,
+		RunnerVersion: runnerVersion, InstanceID: instanceID,
+	})
 	if cfg.BootstrapToken == "" {
 		state, err := d.loadState()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -165,6 +184,117 @@ func New(cfg Config) (*Daemon, error) {
 		}
 	}
 	return d, nil
+}
+
+func newRunnerInstanceID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	hexStr := hex.EncodeToString(b)
+	return hexStr[0:8] + "-" + hexStr[8:12] + "-" + hexStr[12:16] + "-" + hexStr[16:20] + "-" + hexStr[20:32]
+}
+
+func (d *Daemon) ensureMsbSchedulerLocked() *msbprobe.Scheduler {
+	if d.msbSched == nil {
+		d.msbSched = msbprobe.NewScheduler(msbprobe.Config{
+			Interval:         time.Duration(d.msbCfg.IntervalSeconds) * time.Second,
+			Timeout:          time.Duration(d.msbCfg.TimeoutSeconds) * time.Second,
+			MinRunnerVersion: d.msbCfg.MinRunnerVersion, MinMsbVersion: d.msbCfg.MinMsbVersion,
+			RunnerVersion: runnerVersion, ProbeToken: d.msbCfg.ProbeToken, InstanceID: d.instanceID,
+		})
+	}
+	return d.msbSched
+}
+
+func (d *Daemon) msbScheduler() *msbprobe.Scheduler {
+	d.msbCfgMu.Lock()
+	defer d.msbCfgMu.Unlock()
+	return d.ensureMsbSchedulerLocked()
+}
+
+func (d *Daemon) currentMicrosandboxProbeToken() string {
+	if p := d.probeToken.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// microsandboxHeartbeatReport returns only the in-memory cached snapshot whose
+// probeToken matches the server's current token. It never runs a probe.
+func (d *Daemon) microsandboxHeartbeatReport() *domain.RunnerMicrosandboxReport {
+	token := d.currentMicrosandboxProbeToken()
+	if token == "" || d.msbSched == nil {
+		return nil
+	}
+	latest := d.msbSched.Latest()
+	if latest == nil || latest.ProbeToken != token || latest.ProbedAt.IsZero() {
+		return nil
+	}
+	return latest
+}
+
+func (d *Daemon) applyMicrosandboxProbeConfig(p *domain.RunnerMicrosandboxProbeConfig) bool {
+	d.msbCfgMu.Lock()
+	defer d.msbCfgMu.Unlock()
+	next := d.msbCfg
+	if next.IntervalSeconds <= 0 {
+		next.IntervalSeconds = 60
+	}
+	if next.TimeoutSeconds <= 0 {
+		next.TimeoutSeconds = 30
+	}
+	if next.MinRunnerVersion == "" {
+		next.MinRunnerVersion = domain.RunnerVersionMicrosandbox
+	}
+	if next.MinMsbVersion == "" {
+		next.MinMsbVersion = domain.MicrosandboxMinMsbVersion
+	}
+	// Missing microsandboxProbe from an older server falls back to local
+	// defaults for interval/timeout/thresholds while keeping the current token.
+	if p == nil {
+		next.IntervalSeconds = 60
+		next.TimeoutSeconds = 30
+		next.MinRunnerVersion = domain.RunnerVersionMicrosandbox
+		next.MinMsbVersion = domain.MicrosandboxMinMsbVersion
+	} else {
+		if p.IntervalSeconds > 0 {
+			next.IntervalSeconds = p.IntervalSeconds
+		}
+		if p.TimeoutSeconds > 0 {
+			next.TimeoutSeconds = p.TimeoutSeconds
+		}
+		if p.MinRunnerVersion != "" {
+			next.MinRunnerVersion = p.MinRunnerVersion
+		}
+		if p.MinMsbVersion != "" {
+			next.MinMsbVersion = p.MinMsbVersion
+		}
+		if p.ProbeToken != "" {
+			next.ProbeToken = p.ProbeToken
+		}
+	}
+	tokenChanged := next.ProbeToken != d.msbCfg.ProbeToken || d.currentMicrosandboxProbeToken() != next.ProbeToken
+	configChanged := next.IntervalSeconds != d.msbCfg.IntervalSeconds || next.TimeoutSeconds != d.msbCfg.TimeoutSeconds ||
+		next.MinRunnerVersion != d.msbCfg.MinRunnerVersion || next.MinMsbVersion != d.msbCfg.MinMsbVersion
+	if tokenChanged {
+		tok := next.ProbeToken
+		d.probeToken.Store(&tok)
+	}
+	if tokenChanged || configChanged {
+		d.msbCfg = next
+		sched := d.ensureMsbSchedulerLocked()
+		sched.UpdateConfig(msbprobe.Config{
+			Interval:         time.Duration(next.IntervalSeconds) * time.Second,
+			Timeout:          time.Duration(next.TimeoutSeconds) * time.Second,
+			MinRunnerVersion: next.MinRunnerVersion, MinMsbVersion: next.MinMsbVersion,
+			RunnerVersion: runnerVersion, ProbeToken: next.ProbeToken, InstanceID: d.instanceID,
+		})
+		return true
+	}
+	return false
 }
 
 func trimTrailingSlash(s string) string {
@@ -179,6 +309,7 @@ func trimTrailingSlash(s string) string {
 func (d *Daemon) Run(ctx context.Context) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	go d.msbScheduler().Run(ctx)
 	if err := d.ensureRegistered(ctx); err != nil {
 		return err
 	}
@@ -345,6 +476,7 @@ func (d *Daemon) ensureRegistered(ctx context.Context) error {
 				log.Printf("warning: persist runner server URL: %v", err)
 			}
 		}
+		d.msbScheduler().Trigger()
 		return nil
 	}
 	return d.registerLocked(ctx, st.RunnerID)
@@ -359,7 +491,8 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 	if name == "" {
 		name = "runner"
 	}
-	resp, err := d.client.Register(ctx, d.cfg.BootstrapToken, RegisterRequest{
+	regReq := RegisterRequest{
+		InstanceID:             d.instanceID,
 		RunnerID:               runnerID,
 		Name:                   name,
 		OS:                     goruntime.GOOS,
@@ -369,9 +502,16 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 		MaxConcurrency:         d.cfg.MaxConcurrency,
 		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
-	})
+	}
+	if latest := d.microsandboxHeartbeatReport(); latest != nil {
+		regReq.Microsandbox = latest
+	}
+	resp, err := d.client.Register(ctx, d.cfg.BootstrapToken, regReq)
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
+	}
+	if !d.applyMicrosandboxProbeConfig(resp.MicrosandboxProbe) {
+		d.msbScheduler().Trigger()
 	}
 	d.client.SetSession(resp.SessionToken)
 	d.applyRunLimit(resp.RunLimit)
@@ -508,6 +648,10 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Version:                runnerVersion,
 		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+		InstanceID:             d.instanceID,
+	}
+	if latest := d.microsandboxHeartbeatReport(); latest != nil {
+		req.Microsandbox = latest
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()
@@ -531,6 +675,7 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 	} else if err != nil {
 		log.Printf("heartbeat: %v", err)
 	} else {
+		d.applyMicrosandboxProbeConfig(response.MicrosandboxProbe)
 		d.refreshSessionExpiry(response.ExpiresAt)
 		if d.applyRunLimit(response.RunLimit) {
 			d.wakeHeartbeat() // report the applied limit without waiting a full interval
@@ -1731,7 +1876,7 @@ func (d *Daemon) defaultWorkspace(taskID string) string {
 }
 
 // runnerVersion is reported at registration; it matches the module build.
-var runnerVersion = domain.RunnerVersionDockerExit
+var runnerVersion = domain.RunnerVersionMicrosandbox
 
 // Version returns the runner build version reported at registration.
 func Version() string { return runnerVersion }

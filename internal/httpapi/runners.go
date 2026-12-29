@@ -259,8 +259,11 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 			return
 		}
 	}
+	th := currentMicrosandboxThresholds()
 	for i := range list {
 		list[i].Runner = runnerViewForUser(list[i].Runner, user.ID)
+		st := domain.EvaluateRunnerMicrosandbox(list[i].Runner, th)
+		list[i].Runner.Msb = &st
 		if load, ok := loads[list[i].ID]; ok {
 			list[i].Load = &load
 		}
@@ -307,6 +310,13 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 		respond(c, err)
 		return
 	}
+	platformMsb := platform.Msb
+	if platformMsb == nil {
+		st := domain.AggregatePlatformMicrosandbox(nil, currentMicrosandboxThresholds())
+		platformMsb = &st
+		platform.Msb = platformMsb
+	}
+	msbCfg := loadMicrosandboxSettings()
 	result := map[string]any{
 		"runnerId":       runner.ID,
 		"runner":         runnerViewForUser(runner, user.ID),
@@ -317,6 +327,9 @@ func (h *runnersHandlers) runnerDefault(c *gin.Context) {
 		// same rule PUT /api/runners/default enforces.
 		"minRunnerVersion":                  domain.RunnerVersionDefaultSelection,
 		"minPrivilegedSandboxRunnerVersion": domain.RunnerVersionPrivilegedSandbox,
+		"minMicrosandboxRunnerVersion":      msbCfg.MinRunnerVersion,
+		"minMicrosandboxMsbVersion":         msbCfg.MinMsbVersion,
+		"microsandboxAutoAssign":            h.microsandboxAutoAssignSummary(user.ID, projectID, defaults, *platformMsb, msbCfg),
 	}
 	if projectID != "" {
 		result["personalRunnerId"] = defaults.PersonalRunnerID
@@ -347,6 +360,8 @@ func (h *runnersHandlers) platformRunnerStatus(ctx context.Context, projectID st
 			status.Status = domain.RunnerStatusOnline
 		}
 	}
+	msb := h.aggregatePlatformMicrosandbox(projectID)
+	status.Msb = &msb
 	return status, nil
 }
 
@@ -845,15 +860,17 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 		return
 	}
 	var input struct {
-		RunnerID               string                 `json:"runnerId"`
-		Name                   string                 `json:"name"`
-		OS                     string                 `json:"os"`
-		Arch                   string                 `json:"arch"`
-		Version                string                 `json:"version"`
-		Labels                 []string               `json:"labels"`
-		MaxConcurrency         int                    `json:"maxConcurrency"`
-		Runtimes               []domain.RunnerRuntime `json:"runtimes"`
-		NativeSandboxAvailable bool                   `json:"nativeSandboxAvailable"`
+		RunnerID               string                           `json:"runnerId"`
+		Name                   string                           `json:"name"`
+		OS                     string                           `json:"os"`
+		Arch                   string                           `json:"arch"`
+		Version                string                           `json:"version"`
+		Labels                 []string                         `json:"labels"`
+		MaxConcurrency         int                              `json:"maxConcurrency"`
+		Runtimes               []domain.RunnerRuntime           `json:"runtimes"`
+		NativeSandboxAvailable bool                             `json:"nativeSandboxAvailable"`
+		InstanceID             string                           `json:"instanceId"`
+		Microsandbox           *domain.RunnerMicrosandboxReport `json:"microsandbox"`
 	}
 	if !decode(c, &input) {
 		return
@@ -897,6 +914,11 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	expires := now.Add(runnerSessionTTL)
 	runner.SessionTokenHash = hash
 	runner.SessionExpiresAt = &expires
+	// Registration/renewal/restart rotates the probe token and clears any old
+	// success report; fresh readiness only counts after a new probe round.
+	probeToken := newMicrosandboxProbeToken()
+	runner.MicrosandboxProbeToken = probeToken
+	runner.MicrosandboxReport = nil
 	if err := h.repo.RegisterRunner(runner, renew); err != nil {
 		if errors.Is(err, repo.ErrRunnerNotFound) {
 			c.JSON(http.StatusConflict, gin.H{"error": "runner registration changed; retry"})
@@ -911,6 +933,7 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 		"expiresAt":         expires,
 		"heartbeatInterval": 30 * time.Second,
 		"leaseTTL":          runnerTaskLeaseTTL,
+		"microsandboxProbe": microsandboxProbePayload(probeToken),
 	}
 	// The platform quota is shared across machines. Only personal runners
 	// receive a per-machine task limit, including an explicit zero.
@@ -963,11 +986,19 @@ func (h *runnersHandlers) runnerHeartbeat(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	expires := now.Add(runnerSessionTTL)
-	if err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires); err != nil {
+	if input.Microsandbox != nil {
+		clean := domain.SanitizeMicrosandboxReport(*input.Microsandbox)
+		if input.InstanceID != "" {
+			clean.InstanceID = input.InstanceID
+		}
+		input.Microsandbox = &clean
+	}
+	probeToken, err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	response := map[string]any{"ok": true, "serverTime": now, "expiresAt": expires}
+	response := map[string]any{"ok": true, "serverTime": now, "expiresAt": expires, "microsandboxProbe": microsandboxProbePayload(probeToken)}
 	if runner.OwnerUserID > 0 {
 		response["runLimit"] = runner.RunLimit
 	}

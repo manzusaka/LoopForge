@@ -191,10 +191,17 @@ func (r *RunnersRepo) PutRunner(v domain.Runner) error {
 // RegisterRunner creates a new machine or renews a session in its existing
 // owner scope. A renewal cannot replace a row that changed after the lookup.
 func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
+	if strings.TrimSpace(v.MicrosandboxProbeToken) == "" {
+		v.MicrosandboxProbeToken = newMicrosandboxProbeToken()
+	}
 	values, err := runnerWriteValues(v)
 	if err != nil {
 		return err
 	}
+	// Registration (including renew/restart) issues a fresh probe token and clears
+	// the previous success report atomically; PutRunner never touches these keys.
+	values["microsandbox_probe_token"] = v.MicrosandboxProbeToken
+	values["microsandbox_report"] = nil
 	if !renew {
 		if v.OwnerUserID > 0 {
 			values["run_limit"] = domain.DefaultRunnerRunLimit
@@ -385,6 +392,13 @@ func runnerFromRow(row runnerRow) domain.Runner {
 	if row.Updated != nil {
 		v.UpdatedAt = *row.Updated
 	}
+	v.MicrosandboxProbeToken = row.MicrosandboxProbeToken
+	if len(row.MicrosandboxReport) > 0 {
+		var rep domain.RunnerMicrosandboxReport
+		if err := json.Unmarshal(row.MicrosandboxReport, &rep); err == nil {
+			v.MicrosandboxReport = &rep
+		}
+	}
 	return v
 }
 
@@ -417,16 +431,23 @@ func (r *RunnersRepo) RunnerSessionByHash(hash string) (domain.Runner, bool) {
 	return runnerFromRow(row), true
 }
 
-// RunnerHeartbeat records liveness and the latest runtime inventory. The
-// server-side disabled flag survives: a CLI disabled from the 执行器 page
-// stays disabled even though the daemon keeps reporting it online.
-func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, now, sessionExpiresAt time.Time) error {
-	runtimes := report.Runtimes
-	current, ok := r.runnerRow(id)
-	disabled := map[string]bool{}
-	authModes := map[string]string{}
-	if ok {
-		for _, rt := range current.Runtimes {
+// RunnerHeartbeat records liveness and the latest runtime inventory while
+// conditionally persisting Microsandbox probe results under row lock. It
+// returns the currently valid microsandbox probe token.
+func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, now, sessionExpiresAt time.Time) (string, error) {
+	var validToken string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		row, err := r.lockRunner(tx, id)
+		if err != nil {
+			return err
+		}
+		var existingRuntimes []domain.RunnerRuntime
+		if len(row.Runtimes) > 0 {
+			_ = json.Unmarshal(row.Runtimes, &existingRuntimes)
+		}
+		disabled := map[string]bool{}
+		authModes := map[string]string{}
+		for _, rt := range existingRuntimes {
 			if rt.Status == domain.RuntimeStatusDisabled {
 				disabled[rt.Provider] = true
 			}
@@ -434,45 +455,51 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 				authModes[rt.Provider] = rt.AuthMode
 			}
 		}
-	}
-	for i := range runtimes {
-		if disabled[runtimes[i].Provider] {
-			runtimes[i].Status = domain.RuntimeStatusDisabled
+		runtimes := append([]domain.RunnerRuntime(nil), report.Runtimes...)
+		for i := range runtimes {
+			if disabled[runtimes[i].Provider] {
+				runtimes[i].Status = domain.RuntimeStatusDisabled
+			}
+			if domain.IsAgentCLIKind(runtimes[i].Provider) && !domain.SupportsRunnerLogin(runtimes[i].Provider) {
+				runtimes[i].AuthMode = domain.RuntimeAuthPersonal
+			} else if mode := authModes[runtimes[i].Provider]; mode != "" {
+				runtimes[i].AuthMode = mode
+			} else if strings.EqualFold(runtimes[i].Provider, "codebuddy") {
+				runtimes[i].AuthMode = domain.RuntimeAuthLocal
+			} else {
+				runtimes[i].AuthMode = domain.RuntimeAuthLocal
+			}
 		}
-		if domain.IsAgentCLIKind(runtimes[i].Provider) && !domain.SupportsRunnerLogin(runtimes[i].Provider) {
-			runtimes[i].AuthMode = domain.RuntimeAuthPersonal
-		} else if mode := authModes[runtimes[i].Provider]; mode != "" {
-			runtimes[i].AuthMode = mode
-		} else if strings.EqualFold(runtimes[i].Provider, "codebuddy") {
-			runtimes[i].AuthMode = domain.RuntimeAuthPersonal
-		} else {
-			runtimes[i].AuthMode = domain.RuntimeAuthLocal
+		raw, err := json.Marshal(runtimes)
+		if err != nil {
+			return err
 		}
-	}
-	raw, err := json.Marshal(runtimes)
+		updates := map[string]any{
+			"native_sandbox_available": report.NativeSandboxAvailable,
+			"status":                   domain.RunnerStatusOnline, "last_seen_at": now, "runtimes": string(raw),
+			"session_expires_at": sessionExpiresAt, "updated_at": now,
+		}
+		if version := strings.TrimSpace(report.Version); version != "" {
+			updates["runner_version"] = version
+		}
+		if report.MaxConcurrency != nil && *report.MaxConcurrency >= 0 {
+			updates["max_concurrency"] = *report.MaxConcurrency
+		}
+		token, err := r.applyMicrosandboxHeartbeat(tx, row, report, now, updates)
+		if err != nil {
+			return err
+		}
+		res := tx.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		validToken = token
+		return nil
+	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	updates := map[string]any{
-		"native_sandbox_available": report.NativeSandboxAvailable,
-		"status":                   domain.RunnerStatusOnline, "last_seen_at": now, "runtimes": string(raw),
-		"session_expires_at": sessionExpiresAt, "updated_at": now,
-	}
-	if version := strings.TrimSpace(report.Version); version != "" {
-		updates["runner_version"] = version
-	}
-	// The daemon can only report its applied capacity, never change run_limit.
-	if report.MaxConcurrency != nil && *report.MaxConcurrency >= 0 {
-		updates["max_concurrency"] = *report.MaxConcurrency
-	}
-	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return ErrRunnerNotFound
-	}
-	return nil
+	return validToken, nil
 }
 
 // SetRunnerRuntimeAuthMode selects local CLI login or the responsible user's

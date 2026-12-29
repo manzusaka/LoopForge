@@ -127,24 +127,27 @@ func runnerResponseError(method, path string, status int, payload []byte) error 
 // ---------- endpoints ----------
 
 type RegisterRequest struct {
-	RunnerID               string                 `json:"runnerId,omitempty"`
-	Name                   string                 `json:"name"`
-	OS                     string                 `json:"os"`
-	Arch                   string                 `json:"arch"`
-	Version                string                 `json:"version"`
-	Labels                 []string               `json:"labels,omitempty"`
-	MaxConcurrency         int                    `json:"maxConcurrency"`
-	Runtimes               []domain.RunnerRuntime `json:"runtimes,omitempty"`
-	NativeSandboxAvailable bool                   `json:"nativeSandboxAvailable"`
+	RunnerID               string                           `json:"runnerId,omitempty"`
+	Name                   string                           `json:"name"`
+	OS                     string                           `json:"os"`
+	Arch                   string                           `json:"arch"`
+	Version                string                           `json:"version"`
+	Labels                 []string                         `json:"labels,omitempty"`
+	MaxConcurrency         int                              `json:"maxConcurrency"`
+	Runtimes               []domain.RunnerRuntime           `json:"runtimes,omitempty"`
+	NativeSandboxAvailable bool                             `json:"nativeSandboxAvailable"`
+	InstanceID             string                           `json:"instanceId,omitempty"`
+	Microsandbox           *domain.RunnerMicrosandboxReport `json:"microsandbox,omitempty"`
 }
 
 type RegisterResponse struct {
-	RunnerID          string    `json:"runnerId"`
-	SessionToken      string    `json:"sessionToken"`
-	RunLimit          *int      `json:"runLimit,omitempty"`
-	ExpiresAt         time.Time `json:"expiresAt"`
-	HeartbeatInterval int       `json:"heartbeatInterval"`
-	LeaseTTL          int       `json:"leaseTTL"`
+	RunnerID          string                                `json:"runnerId"`
+	SessionToken      string                                `json:"sessionToken"`
+	RunLimit          *int                                  `json:"runLimit,omitempty"`
+	ExpiresAt         time.Time                             `json:"expiresAt"`
+	HeartbeatInterval int                                   `json:"heartbeatInterval"`
+	LeaseTTL          int                                   `json:"leaseTTL"`
+	MicrosandboxProbe *domain.RunnerMicrosandboxProbeConfig `json:"microsandboxProbe,omitempty"`
 }
 
 func (c *Client) Register(ctx context.Context, bootstrapToken string, req RegisterRequest) (*RegisterResponse, error) {
@@ -179,8 +182,9 @@ func (c *Client) Register(ctx context.Context, bootstrapToken string, req Regist
 type HeartbeatRequest = domain.RunnerHeartbeat
 
 type HeartbeatResponse struct {
-	ExpiresAt time.Time `json:"expiresAt"`
-	RunLimit  *int      `json:"runLimit,omitempty"`
+	ExpiresAt         time.Time                             `json:"expiresAt"`
+	RunLimit          *int                                  `json:"runLimit,omitempty"`
+	MicrosandboxProbe *domain.RunnerMicrosandboxProbeConfig `json:"microsandboxProbe,omitempty"`
 }
 
 func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (*HeartbeatResponse, error) {

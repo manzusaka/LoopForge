@@ -48,7 +48,8 @@ type PlatformRunnerStatus struct {
 	CloudPoolOnline int         `json:"cloudPoolOnline"`
 	Load            *RunnerLoad `json:"load"`
 
-	AllowPrivilegedSandbox bool `json:"allowPrivilegedSandbox"`
+	AllowPrivilegedSandbox bool                `json:"allowPrivilegedSandbox"`
+	Msb                    *MicrosandboxStatus `json:"msb,omitempty"`
 }
 
 // RunnerTask states. LEASED sits between QUEUED and RUNNING so a claim that
@@ -333,12 +334,14 @@ const RunnerVersionCreateNewWorkBranch = "0.9.1"
 // RunnerHeartbeat reports the applied task limit separately from the owner's
 // setting. Older daemons omit MaxConcurrency. Zero means unlimited.
 type RunnerHeartbeat struct {
-	Status                 string          `json:"status"`
-	RunningTasks           int             `json:"runningTasks"`
-	MaxConcurrency         *int            `json:"maxConcurrency,omitempty"`
-	Version                string          `json:"version,omitempty"`
-	Runtimes               []RunnerRuntime `json:"runtimes,omitempty"`
-	NativeSandboxAvailable bool            `json:"nativeSandboxAvailable"`
+	Status                 string                    `json:"status"`
+	RunningTasks           int                       `json:"runningTasks"`
+	MaxConcurrency         *int                      `json:"maxConcurrency,omitempty"`
+	Version                string                    `json:"version,omitempty"`
+	Runtimes               []RunnerRuntime           `json:"runtimes,omitempty"`
+	NativeSandboxAvailable bool                      `json:"nativeSandboxAvailable"`
+	InstanceID             string                    `json:"instanceId,omitempty"`
+	Microsandbox           *RunnerMicrosandboxReport `json:"microsandbox,omitempty"`
 }
 
 type Runner struct {
@@ -371,6 +374,10 @@ type Runner struct {
 	UpdatedAt        time.Time             `json:"updatedAt"`
 
 	AllowPrivilegedSandbox bool `json:"allowPrivilegedSandbox"`
+
+	MicrosandboxReport     *RunnerMicrosandboxReport `json:"-"`
+	MicrosandboxProbeToken string                    `json:"-"`
+	Msb                    *MicrosandboxStatus       `json:"msb,omitempty"`
 }
 
 // PublicRunner strips credential material before returning runner data to

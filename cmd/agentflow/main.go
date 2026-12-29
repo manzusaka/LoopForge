@@ -280,6 +280,7 @@ func main() {
 	// claiming work: startup must not execute nodes against an unconfigured engine.
 	e.StartMaintenance(claimCtx)
 	if executeRuns {
+		e.StartMicrosandboxProbe(claimCtx)
 		e.StartClaimLoop(claimCtx)
 	}
 	stopCLIUpdates := startManagedCLIUpdates(claimCtx, role, executeRuns)

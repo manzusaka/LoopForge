@@ -561,7 +561,9 @@ type runnerRow struct {
 	Created                *time.Time `gorm:"column:created_at"`
 	Updated                *time.Time `gorm:"column:updated_at"`
 
-	AllowPrivilegedSandbox bool `gorm:"column:allow_privileged_sandbox;default:false"`
+	AllowPrivilegedSandbox bool   `gorm:"column:allow_privileged_sandbox;default:false"`
+	MicrosandboxReport     []byte `gorm:"column:microsandbox_report;type:json"`
+	MicrosandboxProbeToken string `gorm:"column:microsandbox_probe_token;size:64"`
 }
 
 func (runnerRow) TableName() string { return "runners" }
@@ -672,12 +674,13 @@ type assistantTaskRow struct {
 func (assistantTaskRow) TableName() string { return "assistant_tasks" }
 
 type engineInstanceRow struct {
-	InstanceID    string    `gorm:"column:instance_id;primaryKey;size:255"`
-	Role          string    `gorm:"column:role;size:32"`
-	ControlURL    string    `gorm:"column:control_url;size:512"`
-	WorkspaceHost string    `gorm:"column:workspace_host;size:255"`
-	HeartbeatAt   time.Time `gorm:"column:heartbeat_at"`
-	LeaseUntil    time.Time `gorm:"column:lease_until;index:idx_engine_instances_live"`
+	InstanceID         string    `gorm:"column:instance_id;primaryKey;size:255"`
+	Role               string    `gorm:"column:role;size:32"`
+	ControlURL         string    `gorm:"column:control_url;size:512"`
+	WorkspaceHost      string    `gorm:"column:workspace_host;size:255"`
+	HeartbeatAt        time.Time `gorm:"column:heartbeat_at"`
+	LeaseUntil         time.Time `gorm:"column:lease_until;index:idx_engine_instances_live"`
+	MicrosandboxReport []byte    `gorm:"column:microsandbox_report;type:json"`
 }
 
 func (engineInstanceRow) TableName() string { return "engine_instances" }

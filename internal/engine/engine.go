@@ -42,6 +42,7 @@ type Engine struct {
 	runnerTaskMu   sync.Mutex
 	runnerTaskSubs map[string]map[chan struct{}]struct{}
 	instanceID     string
+	msbProbe       *microsandboxProbeState
 	workspaceHost  string
 	leaseTTL       time.Duration
 	executeRuns    bool
