@@ -274,7 +274,9 @@ func (e *Engine) bindPoolRunner(ctx context.Context, run domain.Run, nodeID stri
 	}
 	deadline := time.Now().Add(poolBindWait)
 	var compatible func(domain.Runner) bool
-	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; run.WorkflowSnapshot.AutoSelectSandbox && snapshot != nil && snapshot.Profile.Driver != domain.SandboxDriverDocker {
+	// 仅 native 家族按池内机器 native 能力过滤；Docker 与 Microsandbox 从通用合格池机器分配。
+	// Microsandbox 机器兼容匹配与就绪准入交 FR-006。
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; run.WorkflowSnapshot.AutoSelectSandbox && snapshot != nil && domain.NativeSandboxDriver(snapshot.Profile.Driver) {
 		repositories := run.RepositoryContexts()
 		compatible = func(runner domain.Runner) bool {
 			return sopNativeRunnerSupports(runner, snapshot.Profile.Driver, run.WorkflowSnapshot, repositories)

@@ -1,0 +1,666 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/engine"
+	"agentflow/internal/repo"
+)
+
+func msbAutoPutAsset(t *testing.T, s *repo.Store, p domain.SandboxProfile) domain.SandboxProfile {
+	t.Helper()
+	if err := s.PutSandbox(p); err != nil {
+		t.Fatalf("PutSandbox %s: %v", p.ID, err)
+	}
+	got, ok := s.Sandbox(p.ID)
+	if !ok {
+		t.Fatalf("sandbox %s missing after save", p.ID)
+	}
+	return got
+}
+
+func msbAutoNewChat(t *testing.T, repoStore *repo.Store, u domain.User, projectID, sessionID string) *AgentToolSession {
+	t.Helper()
+	if err := repoStore.PutAssistantSession(u.ID, domain.AssistantSession{ID: sessionID, ProjectID: projectID}); err != nil {
+		t.Fatal(err)
+	}
+	return &AgentToolSession{
+		Mode: AgentToolAssistant, ProjectID: projectID, UserID: u.ID, User: u,
+		ChatSessionID: sessionID, ChatOwnerID: u.ID,
+	}
+}
+
+func setConversationRunnerMSBState(t *testing.T, s *repo.Store, runnerID string, ready *bool) {
+	t.Helper()
+	r, ok := s.Runner(runnerID)
+	if !ok {
+		t.Fatalf("runner %s missing", runnerID)
+	}
+	if ready == nil {
+		if err := s.DB.Table("runner_microsandbox").Where("runner_id = ?", runnerID).Delete(map[string]any{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	now := time.Now().UTC()
+	dockerOK := *ready
+	report := domain.MicrosandboxReport{
+		OnlineSeq: r.OnlineSeq, DoctorReady: ready, DockerReady: &dockerOK, CheckedAt: &now,
+	}
+	if err := s.ApplyRunnerMicrosandboxReport(runnerID, report); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// FR-005 / AC-01, AC-02, AC-05, AC-19, AC-22 (conversation side).
+// bindConversationWorkspace only persists a "waiting" workspace Run with a frozen
+// snapshot; VM launch belongs to FR-007/008 and is intentionally not triggered.
+func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *testing.T) {
+	h, u, s := chatSandboxFixture(t)
+	h.engine.ConfigureExecution("conv-msb-test", "conv-host", time.Minute, false)
+	gw := agentToolGateway{deps: h.deps}
+
+	runner := domain.Runner{ID: "conv-msb-runner", Name: "Conv runner", OS: "linux", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
+	if err := h.repo.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	notReady := false
+	setConversationRunnerMSBState(t, h.repo, runner.ID, &notReady)
+	s.ExecutionRunnerID = runner.ID
+
+	msbJdk := msbAutoPutAsset(t, h.repo, domain.SandboxProfile{
+		ID: "conv-msb-jdk21", Name: "Micro JDK 21", ProjectID: s.ProjectID, Driver: domain.SandboxDriverMicrosandbox,
+		Toolchain: "JDK 21", Dockerfile: &domain.SandboxDockerfile{Content: "FROM eclipse-temurin:21-jdk\n"},
+	})
+	msbGo := msbAutoPutAsset(t, h.repo, domain.SandboxProfile{
+		ID: "conv-msb-go", Name: "Micro Go", ProjectID: s.ProjectID, Driver: domain.SandboxDriverMicrosandbox,
+		Toolchain: "Go 1.24", Dockerfile: &domain.SandboxDockerfile{Content: "FROM golang:1.24\n"},
+	})
+	dockerPy := msbAutoPutAsset(t, h.repo, domain.SandboxProfile{
+		ID: "conv-docker-py312", Name: "Python 3.12 Docker", ProjectID: s.ProjectID, Driver: domain.SandboxDriverDocker,
+		Toolchain: "Python 3.12", Dockerfile: &domain.SandboxDockerfile{Content: "FROM python:3.12\n"},
+	})
+
+	// AC-01: preference microsandbox puts MSB first, descriptor and guide explain driver and toolchain.
+	if _, err := h.repo.PutAssistantPreferences(u.ID, domain.AssistantPreferences{WorkspaceDriver: domain.SandboxDriverMicrosandbox}); err != nil {
+		t.Fatal(err)
+	}
+	choices, preferred := gw.conversationSandboxChoices(s)
+	if preferred == "" || conversationSandboxKind(choices[0]) != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("expected Microsandbox preferred first, got preferred=%q first=%+v", preferred, choices[0])
+	}
+	desc := gw.workspaceOpenDescriptorFor(s).Description
+	for _, want := range []string{msbJdk.ID, "microsandbox 沙箱", "JDK 21", "倾向 Microsandbox 沙箱"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("descriptor missing %q:\n%s", want, desc)
+		}
+	}
+
+	// AC-01 explicit Agent choice of JDK 21 MSB.
+	boundExplicit, err := gw.bindConversationWorkspace(context.Background(), s, workspaceOpenChoice{SandboxID: msbJdk.ID})
+	if err != nil || !boundExplicit.Created || boundExplicit.Run.WorkflowSnapshot.SandboxProfileID != msbJdk.ID ||
+		boundExplicit.Run.WorkflowSnapshot.SandboxSnapshot == nil || boundExplicit.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox ||
+		boundExplicit.Run.Status != "waiting" {
+		t.Fatalf("AC-01 explicit MSB bind failed: %+v err=%v", boundExplicit, err)
+	}
+
+	// AC-02: unready bound machine, MSB preference, Docker also available, no reusable workspace, Agent passes no ID.
+	sDefault := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-default")
+	sDefault.ExecutionRunnerID = runner.ID
+	boundDefault, err := gw.bindConversationWorkspace(context.Background(), sDefault, workspaceOpenChoice{})
+	if err != nil || !boundDefault.Created || boundDefault.Run.WorkflowSnapshot.SandboxProfileID != preferred ||
+		boundDefault.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-02 preference default did not pick Microsandbox: %+v err=%v (preferred=%s)", boundDefault.Run.WorkflowSnapshot, err, preferred)
+	}
+	if got := h.repo.AssistantPreferences(u.ID).WorkspaceDriver; got != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-02 preference mutated to %q", got)
+	}
+
+	// AC-05: only Docker satisfies the toolchain; Agent chooses Docker while MSB preference stays unchanged.
+	sToolchain := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-toolchain")
+	sToolchain.ExecutionRunnerID = runner.ID
+	boundDocker, err := gw.bindConversationWorkspace(context.Background(), sToolchain, workspaceOpenChoice{SandboxID: dockerPy.ID})
+	if err != nil || boundDocker.Run.WorkflowSnapshot.SandboxProfileID != dockerPy.ID ||
+		boundDocker.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverDocker {
+		t.Fatalf("AC-05 Docker toolchain choice rejected: %+v err=%v", boundDocker, err)
+	}
+	if got := h.repo.AssistantPreferences(u.ID).WorkspaceDriver; got != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-05 preference changed after Docker toolchain choice: %q", got)
+	}
+
+	// AC-19: no preference, Agent proactively selects Microsandbox with machine unready.
+	if _, err := h.repo.PutAssistantPreferences(u.ID, domain.AssistantPreferences{WorkspaceDriver: ""}); err != nil {
+		t.Fatal(err)
+	}
+	sNoPref := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-no-pref")
+	sNoPref.ExecutionRunnerID = runner.ID
+	boundNoPref, err := gw.bindConversationWorkspace(context.Background(), sNoPref, workspaceOpenChoice{SandboxID: msbGo.ID})
+	if err != nil || boundNoPref.Run.WorkflowSnapshot.SandboxProfileID != msbGo.ID ||
+		boundNoPref.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-19 proactive MSB choice failed: %+v err=%v", boundNoPref, err)
+	}
+
+	// AC-22 conversation: no explicit choice, preference, reuse, or toolchain match -> built-in Docker.
+	sBuiltin := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-builtin")
+	_, prefEmpty := gw.conversationSandboxChoices(sBuiltin)
+	boundBuiltin, err := gw.bindConversationWorkspace(context.Background(), sBuiltin, workspaceOpenChoice{})
+	if prefEmpty != "" || err != nil || boundBuiltin.Run.WorkflowSnapshot.SandboxProfileID != repo.DefaultSandboxProfileID ||
+		boundBuiltin.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverDocker {
+		t.Fatalf("AC-22 default Docker fallback failed: preferred=%q id=%s err=%v", prefEmpty, boundBuiltin.Run.WorkflowSnapshot.SandboxProfileID, err)
+	}
+}
+
+// AC-03 and AC-14 (conversation side): authorization scope and invalid/unshared/deleted rejection.
+func TestConversationMicrosandboxAuthorizationScopeAndRejection(t *testing.T) {
+	fx := newSelFixture(t)
+	fx.f.e.ConfigureExecution("msb-scope-http", "host", time.Minute, false)
+	gw := agentToolGateway{deps: &deps{repo: fx.f.s, engine: fx.f.e}}
+	ctx := context.Background()
+
+	projChat := msbAutoNewChat(t, fx.f.s, fx.owner, selProj1, "msb-scope-proj-chat")
+	persChat := msbAutoNewChat(t, fx.f.s, fx.owner, "", "msb-scope-personal-chat")
+
+	projChoices, _ := gw.conversationSandboxChoices(projChat)
+	projIDs := make([]string, 0, len(projChoices))
+	for _, p := range projChoices {
+		projIDs = append(projIDs, p.ID)
+	}
+	if !slices.Contains(projIDs, fx.msbA.ID) || !slices.Contains(projIDs, fx.sharedMSB.ID) || slices.Contains(projIDs, fx.foreignPriv.ID) {
+		t.Fatalf("project conversation candidate scope wrong: %v", projIDs)
+	}
+	projDesc := gw.workspaceOpenDescriptorFor(projChat).Description
+	if strings.Contains(projDesc, fx.foreignPriv.ID) {
+		t.Fatal("project descriptor leaked foreign private Microsandbox")
+	}
+
+	// AC-06 (conversation side): toggling runner Microsandbox ready/unready/stale/missing does not
+	// change conversation candidate IDs or order.
+	convRunner := domain.Runner{ID: "conv-ac06-runner", Name: "AC06 runner", OS: "linux", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
+	if err := fx.f.s.PutRunner(convRunner); err != nil {
+		t.Fatal(err)
+	}
+	projChat.ExecutionRunnerID = convRunner.ID
+	var baseline []string
+	for _, st := range []string{"ready", "unready", "missing", "stale"} {
+		readyFlag := st == "ready" || st == "stale"
+		if st == "missing" {
+			setConversationRunnerMSBState(t, fx.f.s, convRunner.ID, nil)
+		} else {
+			setConversationRunnerMSBState(t, fx.f.s, convRunner.ID, &readyFlag)
+		}
+		gotChoices, _ := gw.conversationSandboxChoices(projChat)
+		gotIDs := make([]string, 0, len(gotChoices))
+		for _, p := range gotChoices {
+			gotIDs = append(gotIDs, p.ID)
+		}
+		if baseline == nil {
+			baseline = gotIDs
+		} else if !slices.Equal(baseline, gotIDs) {
+			t.Fatalf("AC-06 conversation candidates changed for state %s: %v vs %v", st, baseline, gotIDs)
+		}
+	}
+	projChat.ExecutionRunnerID = ""
+
+	persChoices, _ := gw.conversationSandboxChoices(persChat)
+	for _, p := range persChoices {
+		if !p.Shared && p.ID != repo.DefaultSandboxProfileID {
+			t.Fatalf("personal conversation saw non-shared sandbox %s", p.ID)
+		}
+	}
+	persIDs := make([]string, 0, len(persChoices))
+	for _, p := range persChoices {
+		persIDs = append(persIDs, p.ID)
+	}
+	if !slices.Contains(persIDs, fx.sharedMSB.ID) || slices.Contains(persIDs, fx.msbA.ID) || slices.Contains(persIDs, fx.foreignPriv.ID) {
+		t.Fatalf("personal conversation scope wrong: %v", persIDs)
+	}
+
+	// Direct foreign private ID rejected without creating runs.
+	runsBefore := len(fx.f.s.Runs())
+	if _, err := gw.bindConversationWorkspace(ctx, projChat, workspaceOpenChoice{SandboxID: fx.foreignPriv.ID}); err == nil {
+		t.Fatal("project conversation bound foreign private Microsandbox")
+	}
+	if len(fx.f.s.Runs()) != runsBefore {
+		t.Fatal("foreign private rejection created a Run")
+	}
+
+	// AC-14 deleted before bind rejected without new instance.
+	deletedMSB := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "conv-delete-target", Name: "Delete Target", ProjectID: selProj1, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	if err := fx.f.s.DeleteSandbox(deletedMSB.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.bindConversationWorkspace(ctx, projChat, workspaceOpenChoice{SandboxID: deletedMSB.ID}); err == nil {
+		t.Fatal("deleted sandbox bound in conversation")
+	}
+
+	// AC-14 revoked sharing before bind rejected without new instance.
+	revoked := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "conv-revoke-target", Name: "Revoke Target", ProjectID: selProj2, Shared: true, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	revoked.Shared = false
+	revoked.ProjectID = selProj2
+	raw, _ := json.Marshal(revoked)
+	if err := fx.f.s.DB.Table("sandboxes").Where("id = ?", revoked.ID).Update("payload", raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.bindConversationWorkspace(ctx, projChat, workspaceOpenChoice{SandboxID: revoked.ID}); err == nil {
+		t.Fatal("unshared foreign sandbox bound in conversation")
+	}
+	if len(fx.f.s.Runs()) != runsBefore {
+		t.Fatalf("rejected binds created Runs: before=%d after=%d", runsBefore, len(fx.f.s.Runs()))
+	}
+	if got, _ := fx.f.s.AssistantSession(fx.owner.ID, projChat.ChatSessionID); got.WorkspaceRunID != "" {
+		t.Fatalf("failed bind changed conversation workspace binding: %q", got.WorkspaceRunID)
+	}
+}
+
+// AC-12 (conversation), AC-18 (conversation snapshot), and AC-20 (reuse keeps frozen config).
+func TestConversationMicrosandboxExplicitBindingAndFrozenReuse(t *testing.T) {
+	h, u, s := chatSandboxFixture(t)
+	h.engine.ConfigureExecution("conv-msb-reuse", "conv-host", time.Minute, false)
+	gw := agentToolGateway{deps: h.deps}
+	msb := msbAutoPutAsset(t, h.repo, domain.SandboxProfile{
+		ID: "conv-explicit-msb", Name: "Explicit MSB", ProjectID: s.ProjectID, Driver: domain.SandboxDriverMicrosandbox,
+		Environment: map[string]string{"ORIGINAL_ENV": "frozen-value"},
+		Dockerfile:  &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	dockerBox := domain.SandboxProfile{
+		ID: "conv-pref-docker", Name: "Preferred Docker", ProjectID: s.ProjectID, Driver: domain.SandboxDriverDocker,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM python:3.12\n"},
+	}
+	msbAutoPutAsset(t, h.repo, dockerBox)
+	if _, err := h.repo.PutAssistantPreferences(u.ID, domain.AssistantPreferences{WorkspaceDriver: domain.SandboxDriverDocker}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session-level explicit binding (s.SandboxProfileID) overrides Docker preference.
+	s.SandboxProfileID = msb.ID
+	bound, err := gw.bindConversationWorkspace(context.Background(), s, workspaceOpenChoice{})
+	if err != nil || bound.Run.WorkflowSnapshot.SandboxProfileID != msb.ID ||
+		bound.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-12 session explicit MSB overridden by preference: %+v err=%v", bound, err)
+	}
+
+	// Agent choice explicit MSB also overrides Docker preference on a fresh session.
+	sAgent := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-agent-explicit-chat")
+	boundAgent, err := gw.bindConversationWorkspace(context.Background(), sAgent, workspaceOpenChoice{SandboxID: msb.ID})
+	if err != nil || boundAgent.Run.WorkflowSnapshot.SandboxProfileID != msb.ID {
+		t.Fatalf("AC-12 Agent explicit MSB overridden by preference: %s err=%v", boundAgent.Run.WorkflowSnapshot.SandboxProfileID, err)
+	}
+
+	// AC-20: preference changes to Docker and source asset mutates; ordinary Q&A does not create runs,
+	// and reusing without a new environment keeps the frozen snapshot.
+	if _, err := h.repo.PutAssistantPreferences(u.ID, domain.AssistantPreferences{WorkspaceDriver: domain.SandboxDriverDocker}); err != nil {
+		t.Fatal(err)
+	}
+	mutated := msb
+	mutated.Dockerfile = &domain.SandboxDockerfile{Content: "FROM alpine:3.21\n"}
+	mutated.Environment = map[string]string{"ORIGINAL_ENV": "changed-after-freeze"}
+	if err := h.repo.PutSandbox(mutated); err != nil {
+		t.Fatal(err)
+	}
+	// Ordinary Q&A never calls workbench_workspace_open: nothing runs in between.
+	runsAfterEdit := len(h.repo.Runs())
+	reused, err := gw.bindConversationWorkspace(context.Background(), s, workspaceOpenChoice{})
+	if err != nil || !reused.Reused || reused.Created || reused.Run.ID != bound.Run.ID || len(h.repo.Runs()) != runsAfterEdit {
+		t.Fatalf("AC-20 workspace not reused after preference change: %+v err=%v", reused, err)
+	}
+	frozen := reused.Run.WorkflowSnapshot.SandboxSnapshot
+	if frozen == nil || frozen.Profile.Driver != domain.SandboxDriverMicrosandbox || frozen.Dockerfile == nil ||
+		frozen.Dockerfile.Content != "FROM alpine:3.20\n" || frozen.Profile.Environment["ORIGINAL_ENV"] != "frozen-value" {
+		t.Fatalf("AC-20 frozen snapshot was altered: %+v", frozen)
+	}
+}
+
+// AC-04: scheduled AI prompt tasks (/api/assistant/tasks) reuse the conversation selection path
+// with the saver's identity, preferences, and conversation project scope.
+// This verifies identity/preference/scope propagation only; external LLM CLI is not executed.
+func TestAssistantTaskMicrosandboxUsesSaverIdentityAndScope(t *testing.T) {
+	fx := newSelFixture(t)
+	fx.f.e.ConfigureExecution("msb-task-http", "host", time.Minute, false)
+	gw := agentToolGateway{deps: &deps{repo: fx.f.s, engine: fx.f.e}}
+
+	saver := domain.User{LoginName: "msb-task-saver", ChineseName: "保存人"}
+	other := domain.User{LoginName: "msb-task-other", ChineseName: "其他成员"}
+	for _, u := range []*domain.User{&saver, &other} {
+		if err := fx.f.s.PutUser(*u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saver, _ = fx.f.s.UserByLoginName("msb-task-saver")
+	other, _ = fx.f.s.UserByLoginName("msb-task-other")
+	if _, err := fx.f.s.PutAssistantPreferences(saver.ID, domain.AssistantPreferences{WorkspaceDriver: domain.SandboxDriverMicrosandbox}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.f.s.PutAssistantPreferences(other.ID, domain.AssistantPreferences{WorkspaceDriver: domain.SandboxDriverDocker}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project where another user (other) is Owner and saver is a member.
+	projID := "msb-task-proj"
+	if err := fx.f.s.PutProject(domain.Project{
+		ID: projID, Name: "Task Project", OwnerID: other.ID,
+		Members: []domain.ProjectMember{{UserID: saver.ID, Role: domain.ProjectRoleMember}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projMSB := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "task-proj-msb", Name: "Task Proj MSB", ProjectID: projID, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	sharedMSB := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "task-shared-msb", Name: "Task Shared MSB", ProjectID: selProj2, Shared: true, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+
+	// Task struct carries no sandbox field; identity comes from task.UserID / task.ProjectID.
+	taskType := reflect.TypeOf(assistantTask{})
+	for i := 0; i < taskType.NumField(); i++ {
+		if tag := strings.ToLower(taskType.Field(i).Tag.Get("json")); strings.Contains(tag, "sandbox") {
+			t.Fatalf("assistant task unexpectedly has sandbox field %s", taskType.Field(i).Name)
+		}
+	}
+	for _, scope := range []struct {
+		name      string
+		projectID string
+		wantFirst string
+	}{
+		{name: "project task", projectID: projID, wantFirst: projMSB.ID},
+		{name: "personal task", projectID: "", wantFirst: sharedMSB.ID},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			task := assistantTask{ID: "msb-task-" + scope.name, UserID: saver.ID, ProjectID: scope.projectID, Name: "巡检", Prompt: "检查", Enabled: true}
+			// Mirror executeAssistantTask / listDueAssistantTasks identity resolution:
+			// user is loaded from task.UserID, session ProjectID is task.ProjectID.
+			saverUser, ok := fx.f.s.User(task.UserID)
+			if !ok {
+				t.Fatal("saver user missing")
+			}
+			sess := msbAutoNewChat(t, fx.f.s, saverUser, task.ProjectID, "sess-"+task.ID)
+			choices, preferred := gw.conversationSandboxChoices(sess)
+			if preferred == "" || conversationSandboxKind(choices[0]) != domain.SandboxDriverMicrosandbox {
+				t.Fatalf("task did not inherit saver microsandbox preference: preferred=%q", preferred)
+			}
+			ids := make([]string, 0, len(choices))
+			for _, p := range choices {
+				ids = append(ids, p.ID)
+			}
+			if scope.projectID != "" {
+				if !slices.Contains(ids, projMSB.ID) || !slices.Contains(ids, sharedMSB.ID) || slices.Contains(ids, fx.foreignPriv.ID) {
+					t.Fatalf("project task scope wrong: %v", ids)
+				}
+			} else if slices.Contains(ids, projMSB.ID) || !slices.Contains(ids, sharedMSB.ID) {
+				t.Fatalf("personal task scope wrong: %v", ids)
+			}
+			bound, err := gw.bindConversationWorkspace(context.Background(), sess, workspaceOpenChoice{})
+			if err != nil || bound.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+				t.Fatalf("task default workspace did not bind Microsandbox: %+v err=%v", bound, err)
+			}
+			// Confirm preference owner separation (other user prefers docker and is unaffected).
+			if fx.f.s.AssistantPreferences(other.ID).WorkspaceDriver != domain.SandboxDriverDocker {
+				t.Fatal("other user preference changed")
+			}
+		})
+	}
+}
+
+// NFR-002 (HTTP side): model prompt only serializes minimal candidate metadata and redacts secrets.
+func TestSOPSandboxSelectionPromptRedactsAndOmitsSandboxSecrets(t *testing.T) {
+	user := domain.User{ID: 77, LoginName: "prompt-owner", CodeBuddyAPIKey: "SECRET_PROMPT_KEY_998877"}
+	const envSecret = "SECRET_ENV_998877"
+	const dockerSecret = "SECRET_DOCKERFILE_BODY_998877"
+	sel := engine.SOPSandboxSelection{
+		WorkflowName: "Build", Task: "compile with " + user.CodeBuddyAPIKey + " safely",
+		DefaultSandboxID: repo.DefaultSandboxProfileID,
+		Candidates: []engine.SOPSandboxCandidate{
+			{ID: "msb-safe", Name: "MSB JDK21", Driver: domain.SandboxDriverMicrosandbox, Toolchain: "JDK 21"},
+		},
+	}
+	prompt := sopSandboxSelectionPrompt(sel, user)
+	if prompt == "" {
+		t.Fatal("empty prompt")
+	}
+	for _, leak := range []string{user.CodeBuddyAPIKey, envSecret, dockerSecret, "dockerfile", "environment", "FROM eclipse"} {
+		if strings.Contains(strings.ToLower(prompt), strings.ToLower(leak)) {
+			t.Fatalf("prompt contains forbidden field/secret %q: %s", leak, prompt)
+		}
+	}
+	if !strings.Contains(prompt, `"driver":"microsandbox"`) || !strings.Contains(prompt, `"toolchain":"JDK 21"`) {
+		t.Fatalf("prompt missing microsandbox driver/toolchain metadata: %s", prompt)
+	}
+}
+
+// AC-11, AC-12, AC-13, AC-18 HTTP side across /api/runs(/preflight) and /api/issues/:id/dispatch(-preflight).
+func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
+	fx := newSelFixture(t)
+	fx.f.e.ConfigureExecution("msb-http-test", "host", time.Minute, false)
+
+	runner := domain.Runner{
+		ID: "msb-http-pinned-runner", Name: "HTTP Pinned MSB Host", OS: "linux", Arch: "amd64",
+		Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false, OwnerUserID: fx.owner.ID,
+	}
+	if err := fx.f.s.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.f.s.SetRunnerSharedProjects(runner.ID, fx.owner.ID, []string{selProj1}); err != nil {
+		t.Fatal(err)
+	}
+	notReady := false
+	setConversationRunnerMSBState(t, fx.f.s, runner.ID, &notReady)
+
+	// Auto-select LOOP bound to runner on its script node, and preferred repo pointing at another MSB.
+	autoWF := domain.WorkflowDefinition{
+		ID: "msb-http-auto-wf", Name: "MSB Auto HTTP", ProjectID: selProj1, Status: "published", Version: 1,
+		AutoSelectSandbox: true,
+		Nodes:             []domain.WorkflowNode{{ID: "build", Name: "Build", Type: "script", ScriptLanguage: "shell", Script: "true", ExecutionRunnerID: runner.ID}},
+	}
+	if err := fx.f.s.PutWorkflow(autoWF); err != nil {
+		t.Fatal(err)
+	}
+	dockerOther := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "msb-http-other-docker", Name: "Other Docker", ProjectID: selProj1, Driver: domain.SandboxDriverDocker,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	repoDef := domain.Repository{
+		ID: "msb-http-repo", ProjectID: selProj1, Name: "MSB HTTP Repo", Provider: domain.RepositoryProviderHTTPS,
+		CloneURL: "https://git.example.test/msb-http.git", DefaultBranch: "main", PreferredSandboxID: dockerOther.ID,
+	}
+	if err := fx.f.s.PutRepository(repoDef); err != nil {
+		t.Fatal(err)
+	}
+
+	// AC-12 explicit fixed MSB LOOP (with repo preferred different) must never call model.
+	explicitWF := autoWF
+	explicitWF.ID = "msb-http-explicit-wf"
+	explicitWF.AutoSelectSandbox = false
+	explicitWF.SandboxProfileID = fx.msbA.ID
+	explicitWF.Nodes = []domain.WorkflowNode{{ID: "build", Name: "Build", Type: "script", ScriptLanguage: "shell", Script: "true", ExecutionRunnerID: runner.ID}}
+	if err := fx.f.s.PutWorkflow(explicitWF); err != nil {
+		t.Fatal(err)
+	}
+
+	modelCalls := 0
+	returnMSB := true
+	fx.f.e.SelectSOPSandbox = func(_ context.Context, sel engine.SOPSandboxSelection) string {
+		modelCalls++
+		if !slices.ContainsFunc(sel.Candidates, func(c engine.SOPSandboxCandidate) bool { return c.Driver == domain.SandboxDriverMicrosandbox }) {
+			t.Errorf("no microsandbox candidate in HTTP model selection: %+v", sel.Candidates)
+		}
+		if returnMSB {
+			for _, c := range sel.Candidates {
+				if c.ID == fx.msbB.ID {
+					return c.ID
+				}
+			}
+		}
+		return ""
+	}
+
+	// AC-13 / AC-11 preflight without preferred interference: unready MSB on runner, model calls 0, no Run rows.
+	// AC-13: preflight with preferred MSB unready on runner: model calls 0, no Run rows.
+	repoPrefMSB := repoDef
+	repoPrefMSB.ID = "msb-http-msb-pref-repo"
+	repoPrefMSB.Name = "MSB Pref Repo"
+	repoPrefMSB.CloneURL = "https://git.example.test/msb-pref.git"
+	repoPrefMSB.PreferredSandboxID = fx.msbB.ID
+	if err := fx.f.s.PutRepository(repoPrefMSB); err != nil {
+		t.Fatal(err)
+	}
+	callsBeforePref := modelCalls
+	runsBefore := len(fx.f.s.Runs())
+	preAuto := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
+		map[string]any{"workflowId": autoWF.ID, "projectId": selProj1, "repositoryId": repoPrefMSB.ID}, http.StatusOK)
+	if preAuto.Blocker != "" || modelCalls != callsBeforePref || len(fx.f.s.Runs()) != runsBefore {
+		t.Fatalf("AC-13 unready MSB preflight blocked or called model: blocker=%q callsDelta=%d runsDelta=%d", preAuto.Blocker, modelCalls-callsBeforePref, len(fx.f.s.Runs())-runsBefore)
+	}
+
+	// Preflight invalid preferred -> HTTP 200 with Blocker, model not called.
+	badPrefRepo := repoDef
+	badPrefRepo.ID = "msb-http-bad-pref-repo"
+	badPrefRepo.Name = "Bad Pref Repo"
+	badPrefRepo.CloneURL = "https://git.example.test/msb-bad-pref.git"
+	badPrefRepo.PreferredSandboxID = "msb-http-deleted-preferred"
+	deletedPref := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "msb-http-deleted-preferred", Name: "Deleted Pref", ProjectID: selProj1, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	if err := fx.f.s.PutRepository(badPrefRepo); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.f.s.DeleteSandbox(deletedPref.ID); err != nil {
+		t.Fatal(err)
+	}
+	callsBeforeBadPre := modelCalls
+	blockedRunPre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
+		map[string]any{"workflowId": autoWF.ID, "projectId": selProj1, "repositoryId": badPrefRepo.ID}, http.StatusOK)
+	if !strings.Contains(blockedRunPre.Blocker, "首选沙箱") || modelCalls != callsBeforeBadPre {
+		t.Fatalf("AC-11 /api/runs/preflight blocker=%q callsDelta=%d", blockedRunPre.Blocker, modelCalls-callsBeforeBadPre)
+	}
+
+	// Issue bound to runner and repository for dispatch-preflight and dispatch.
+	issue := domain.Issue{
+		ID: "msb-http-issue", ProjectID: selProj1, Title: "Use JDK 21 MSB", Status: "todo",
+		WorkflowID: autoWF.ID, RepositoryID: repoDef.ID, ExecutionRunnerID: runner.ID,
+	}
+	if err := fx.f.s.PutIssue(issue); err != nil {
+		t.Fatal(err)
+	}
+	issueBadPref := domain.Issue{
+		ID: "msb-http-issue-bad-pref", ProjectID: selProj1, Title: "Bad pref issue", Status: "todo",
+		WorkflowID: autoWF.ID, RepositoryID: badPrefRepo.ID,
+	}
+	if err := fx.f.s.PutIssue(issueBadPref); err != nil {
+		t.Fatal(err)
+	}
+
+	// AC-11 dispatch-preflight with deleted preferred sandbox: Blocker HTTP 200, model not called.
+	blockedDispatchPre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issueBadPref.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
+	if !strings.Contains(blockedDispatchPre.Blocker, "首选沙箱") || modelCalls != callsBeforeBadPre {
+		t.Fatalf("AC-11 dispatch-preflight blocker=%q callsDelta=%d", blockedDispatchPre.Blocker, modelCalls-callsBeforeBadPre)
+	}
+
+	// AC-13 dispatch-preflight on issue with preferred docker (or without preferred) never calls model and creates no run.
+	runsBeforeIssuePre := len(fx.f.s.Runs())
+	issuePre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issue.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
+	if issuePre.Blocker != "" && strings.Contains(issuePre.Blocker, "不支持沙箱") {
+		t.Fatalf("dispatch-preflight misclassified MSB as native: %s", issuePre.Blocker)
+	}
+	if len(fx.f.s.Runs()) != runsBeforeIssuePre {
+		t.Fatal("dispatch-preflight created a Run")
+	}
+
+	// AC-12 explicit binding via /api/runs and /api/issues/:id/dispatch skips model.
+	explicitBody := map[string]any{"workflowId": explicitWF.ID, "projectId": selProj1}
+	explicitRun := requestJSONAuthed[domain.Run](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs", explicitBody, http.StatusCreated)
+	if explicitRun.WorkflowSnapshot.SandboxProfileID != fx.msbA.ID || explicitRun.WorkflowSnapshot.SandboxSnapshot == nil ||
+		explicitRun.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-12 /api/runs explicit snapshot wrong: %+v", explicitRun.WorkflowSnapshot)
+	}
+	explicitIssue := issue
+	explicitIssue.ID = "msb-http-explicit-issue"
+	explicitIssue.WorkflowID = explicitWF.ID
+	if err := fx.f.s.PutIssue(explicitIssue); err != nil {
+		t.Fatal(err)
+	}
+	explicitTask := requestJSONAuthed[domain.Task](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+explicitIssue.ID+"/dispatch", map[string]any{}, http.StatusCreated)
+	explicitDispatched := requestJSONAuthed[domain.Run](t, fx.f.h, fx.owner, http.MethodGet, "/api/runs/"+explicitTask.RunID, nil, http.StatusOK)
+	if explicitDispatched.WorkflowSnapshot.SandboxProfileID != fx.msbA.ID ||
+		explicitDispatched.ExecutionContext.ExecutionRunnerID != runner.ID {
+		t.Fatalf("AC-12 explicit dispatch lost MSB or machine binding: sb=%s runner=%s",
+			explicitDispatched.WorkflowSnapshot.SandboxProfileID, explicitDispatched.ExecutionContext.ExecutionRunnerID)
+	}
+	if modelCalls != callsBeforeBadPre {
+		t.Fatalf("explicit binding invoked model: delta=%d", modelCalls-callsBeforeBadPre)
+	}
+
+	// AC-18 auto mode: repository preferred points to Microsandbox (switch repo preferred to fx.msbB.ID), unready runner,
+	// POST /api/runs and /api/issues/:id/dispatch select MSB, keep runner constraint, and freeze driver.
+	repoDef.PreferredSandboxID = fx.msbB.ID
+	if err := fx.f.s.PutRepository(repoDef); err != nil {
+		t.Fatal(err)
+	}
+	callsBeforeStart := modelCalls
+	autoRun := requestJSONAuthed[domain.Run](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs",
+		map[string]any{"workflowId": autoWF.ID, "projectId": selProj1, "repositoryId": repoDef.ID}, http.StatusCreated)
+	if autoRun.WorkflowSnapshot.SandboxProfileID != fx.msbB.ID || autoRun.WorkflowSnapshot.SandboxSnapshot == nil ||
+		autoRun.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox ||
+		autoRun.ExecutionContext.ExecutionRunnerID != runner.ID {
+		t.Fatalf("AC-18 /api/runs auto MSB snapshot/machine wrong: id=%s runner=%s snapshot=%+v",
+			autoRun.WorkflowSnapshot.SandboxProfileID, autoRun.ExecutionContext.ExecutionRunnerID, autoRun.WorkflowSnapshot.SandboxSnapshot)
+	}
+	if modelCalls != callsBeforeStart {
+		t.Fatalf("repository preferred auto selection called model: delta=%d", modelCalls-callsBeforeStart)
+	}
+
+	// Auto mode with model selecting MSB on a fresh issue bound to a repository without preferred sandbox.
+	modelRepo := domain.Repository{
+		ID: "msb-http-model-repo", ProjectID: selProj1, Name: "Model Repo", Provider: domain.RepositoryProviderHTTPS,
+		CloneURL: "https://git.example.test/msb-model.git", DefaultBranch: "main",
+	}
+	if err := fx.f.s.PutRepository(modelRepo); err != nil {
+		t.Fatal(err)
+	}
+	autoProjWF := domain.WorkflowDefinition{
+		ID: "msb-http-model-auto-wf", Name: "MSB Model Auto", ProjectID: selProj1, Status: "published", Version: 1, AutoSelectSandbox: true,
+		Nodes: []domain.WorkflowNode{{ID: "build", Name: "Build", Type: "script", ScriptLanguage: "shell", Script: "true", ExecutionRunnerID: runner.ID}},
+	}
+	if err := fx.f.s.PutWorkflow(autoProjWF); err != nil {
+		t.Fatal(err)
+	}
+	issueAuto := issue
+	issueAuto.RepositoryID = modelRepo.ID
+	issueAuto.RepositoryIDs = nil
+	issueAuto.WorkflowID = autoProjWF.ID
+	issueAuto.ID = "msb-http-model-auto-issue"
+	if err := fx.f.s.PutIssue(issueAuto); err != nil {
+		t.Fatal(err)
+	}
+	task := requestJSONAuthed[domain.Task](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issueAuto.ID+"/dispatch", map[string]any{}, http.StatusCreated)
+	dispatched := requestJSONAuthed[domain.Run](t, fx.f.h, fx.owner, http.MethodGet, "/api/runs/"+task.RunID, nil, http.StatusOK)
+	if dispatched.WorkflowSnapshot.SandboxProfileID != fx.msbB.ID || dispatched.WorkflowSnapshot.SandboxSnapshot == nil ||
+		dispatched.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox ||
+		dispatched.ExecutionContext.ExecutionRunnerID != runner.ID {
+		t.Fatalf("AC-18 dispatch selected snapshot wrong: %+v runner=%s", dispatched.WorkflowSnapshot, dispatched.ExecutionContext.ExecutionRunnerID)
+	}
+	hasEvent := slices.ContainsFunc(dispatched.Events, func(ev domain.RunEvent) bool {
+		return ev.Type == domain.RunEventSandboxSelected && strings.Contains(ev.Message, fx.msbB.ID)
+	})
+	if !hasEvent {
+		t.Fatalf("dispatch missing sandbox.selected event with MSB ID: %+v", dispatched.Events)
+	}
+	if modelCalls <= callsBeforeStart {
+		t.Fatalf("expected model to select for repository without preference: calls before=%d after=%d", callsBeforeStart, modelCalls)
+	}
+}

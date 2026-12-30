@@ -60,13 +60,21 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 		dockerAvailable = runtime.DockerReady()
 	}
 	supported := func(profile domain.SandboxProfile) bool {
-		if profile.Driver == domain.SandboxDriverDocker {
+		switch profile.Driver {
+		case domain.SandboxDriverMicrosandbox:
+			// Microsandbox 独立于 native 判断：候选资格只看资产有效性与非特权；
+			// 目标机器 Microsandbox 就绪与兼容匹配交给 FR-006 启动准入。
+			return !profile.Privileged
+		case domain.SandboxDriverDocker:
 			return dockerAvailable && !profile.Privileged
+		default:
+			return nativeAvailable(profile.Driver)
 		}
-		return nativeAvailable(profile.Driver)
 	}
 	bind := func(profile domain.SandboxProfile) bool {
-		if poolLabel == "" || profile.Driver == domain.SandboxDriverDocker {
+		// 只有 native 家族需要按池内机器 native 能力换绑；Docker 与 Microsandbox
+		// 均保留原机器约束与调度范围（Microsandbox 机器兼容匹配交 FR-006）。
+		if poolLabel == "" || !domain.NativeSandboxDriver(profile.Driver) {
 			return true
 		}
 		// The set of online machines may have changed during the model call.
