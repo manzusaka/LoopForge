@@ -54,6 +54,12 @@ func SwitchSandboxProfile(existing *SandboxProfile, incoming SandboxProfile) (Sa
 	out := incoming
 	out.Driver = SandboxDriverKey(out.Driver)
 	out.DockerfileID = ""
+	if out.Driver == SandboxDriverNative {
+		out.NativeWritablePaths = NormalizeNativeWritablePaths(out.NativeWritablePaths)
+	} else {
+		// Only native sandboxes write to host directories.
+		out.NativeWritablePaths = nil
+	}
 	if existing != nil && SandboxDriverKey(existing.Driver) == out.Driver {
 		return out, nil // same-driver edit: keep the incoming values as-is
 	}
