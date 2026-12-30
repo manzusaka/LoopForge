@@ -41,12 +41,11 @@ async function toggleShare(kind,id,targetShared){
     })))return;
     if(kind==='agent'&&!full.shared&&(full.skills||[]).length)state.data.skills=await api('/api/skills',{silent:true});
     if(kind==='agent'&&!await confirmRoleSharing({...full,shared:!full.shared},full))return;
-    const sandboxConfirmOptions=()=>({title:lfT('确认共享沙箱','Confirm sandbox sharing'),message:lfT('其他项目将可以使用该沙箱。','Other projects will be able to use this sandbox.'),confirmText:lfT('确认共享并保存','Share sandbox and save'),cancelText:lfT('取消','Cancel'),info:true});
     let confirmSandboxShare=false;
     if(kind==='workflow'&&!full.shared&&!full.autoSelectSandbox&&full.sandboxProfileId){
       const box=(state.data.sandboxes||[]).find(s=>s.id===full.sandboxProfileId);
       if(box&&!box.shared){
-        if(!(await afConfirm(sandboxConfirmOptions())))return;
+        if(!(await afConfirm(sandboxShareConfirmOptions())))return;
         confirmSandboxShare=true;
       }
     }
@@ -56,7 +55,7 @@ async function toggleShare(kind,id,targetShared){
     try{saved=await api(targetPath,{method:'PUT',body:JSON.stringify(payload)})}
     catch(err){
       if(kind!=='workflow'||err?.code!=='sandbox-share-confirmation-required')throw err;
-      if(!(await afConfirm(sandboxConfirmOptions())))return;
+      if(!(await afConfirm(sandboxShareConfirmOptions())))return;
       confirmSandboxShare=true;
       saved=await api(targetPath,{method:'PUT',body:JSON.stringify({...payload,confirmShareSandbox:true})});
     }

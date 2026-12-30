@@ -15,6 +15,7 @@ function sopSandboxLabel(sandbox){
   return name;
 }
 function microsandboxStaticHintText(){return lfT('仅支持已就绪的 Microsandbox 执行机器。','Only ready Microsandbox execution machines are supported.')}
+function sandboxShareConfirmOptions(){return {title:lfT('确认共享沙箱','Confirm sandbox sharing'),message:lfT('其他项目将可以使用该沙箱。','Other projects will be able to use this sandbox.'),confirmText:lfT('确认共享并保存','Share sandbox and save'),cancelText:lfT('取消','Cancel'),info:true}}
 function sopSandboxDriverLabel(driver){
   const raw=typeof sandboxDriverLabel==='function'?sandboxDriverLabel(driver):({native:'系统轻量隔离',seatbelt:'系统轻量隔离',bwrap:'系统轻量隔离',microsandbox:'Microsandbox'}[driver]||'Docker');
   return raw==='系统轻量隔离'?lfT('系统轻量隔离','Lightweight system isolation'):raw;
@@ -1703,7 +1704,7 @@ async function saveWorkflow(){
     }
   }
   if(typeof validateWorkflowSandboxDraftLocal==='function')await validateWorkflowSandboxDraftLocal();
-  const shareConfirmOptions=()=>({title:lfT('确认共享沙箱','Confirm sandbox sharing'),message:lfT('其他项目将可以使用该沙箱。','Other projects will be able to use this sandbox.'),confirmText:lfT('确认共享并保存','Share sandbox and save'),cancelText:lfT('取消','Cancel'),info:true});
+  const shareConfirmOptions=typeof sandboxShareConfirmOptions==='function'?sandboxShareConfirmOptions:()=>({});
   const cancelledError=()=>{const e=new Error('cancelled');e.cancelled=true;return e};
   let confirmedShare=false;
   if(typeof workflowNeedsSandboxShareConfirm==='function'&&workflowNeedsSandboxShareConfirm(state.workflow)){

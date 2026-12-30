@@ -142,8 +142,7 @@ func (r *CatalogRepo) ValidateWorkflowSharing(v domain.WorkflowDefinition) error
 func (r *CatalogRepo) PutWorkflowWithSharedSandbox(v domain.WorkflowDefinition, sandboxID string, recheck func(*gorm.DB, domain.SandboxProfile) error) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	return r.DB.Transaction(func(tx *gorm.DB) error {
-		catalog := *r
-		catalog.deps = &deps{DB: tx}
+		catalog := newStore(tx).CatalogRepo
 		var lockedRow struct{ ID string }
 		if err := catalog.locking(catalog.DB.Table("sandboxes")).Select("id").Where("id = ?", sandboxID).Take(&lockedRow).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

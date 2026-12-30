@@ -119,7 +119,7 @@ function syncRepoDrawerSandboxHint(){
   const optionDisabled=select?.selectedOptions?.[0]?.disabled;
   const profile=sid&&!optionDisabled?(state.data.sandboxes||[]).find(p=>p.id===sid):null;
   const isMsb=profile?.driver==='microsandbox';
-  hint.textContent=lfT('仅支持已就绪的 Microsandbox 执行机器。','Only ready Microsandbox execution machines are supported.');
+  hint.textContent=microsandboxStaticHintText();
   hint.hidden=!isMsb;
   if(def)def.hidden=isMsb;
 }
