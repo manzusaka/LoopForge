@@ -57,9 +57,9 @@ func setRunnerMSBReadiness(t *testing.T, s *repo.Store, runnerID, state string) 
 		t.Fatal(err)
 	}
 	if state == "missing" {
-		r, _ := s.Runner(runnerID)
-		if r.Microsandbox != nil && r.Microsandbox.CheckedAt != nil {
-			t.Fatalf("expected missing microsandbox report, got %+v", r.Microsandbox)
+		got, _ := s.Runner(runnerID)
+		if got.Microsandbox != nil && got.Microsandbox.CheckedAt != nil || got.Microsandbox != nil && got.Microsandbox.CountedReady {
+			t.Fatalf("expected missing microsandbox report, got %+v", got.Microsandbox)
 		}
 		return
 	}
@@ -69,16 +69,7 @@ func setRunnerMSBReadiness(t *testing.T, s *repo.Store, runnerID, state string) 
 	}
 	now := time.Now().UTC()
 	checkedAt := now
-	okFlag := true
-	switch state {
-	case "ready":
-	case "unready":
-		okFlag = false
-	case "stale":
-		checkedAt = now.Add(-24 * time.Hour)
-	default:
-		t.Fatalf("unknown microsandbox state %q", state)
-	}
+	okFlag := state != "unready"
 	version := "0.10.0"
 	report := domain.MicrosandboxReport{
 		OnlineSeq: r.OnlineSeq, DoctorReady: &okFlag, DockerReady: &okFlag,
@@ -87,9 +78,30 @@ func setRunnerMSBReadiness(t *testing.T, s *repo.Store, runnerID, state string) 
 	if err := s.ApplyRunnerMicrosandboxReport(runnerID, report); err != nil {
 		t.Fatal(err)
 	}
+	if state == "stale" {
+		// Runner reconnect advances online_seq: the persisted ready report now belongs
+		// to an old epoch (stale/expired) even though DoctorReady/DockerReady remain true.
+		if err := s.DB.Exec("UPDATE runners SET online_seq = online_seq + 1 WHERE id = ?", runnerID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, _ := s.Runner(runnerID)
 	if got.Microsandbox == nil {
-		t.Fatalf("expected persisted microsandbox report for state %s", state)
+		t.Fatalf("expected persisted microsandbox status for state %s", state)
+	}
+	switch state {
+	case "ready":
+		if !domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) || !got.Microsandbox.CountedReady {
+			t.Fatalf("ready state not effective-ready: %+v", got.Microsandbox)
+		}
+	case "unready":
+		if got.Microsandbox.CheckedAt == nil || got.Microsandbox.OnlineSeq != got.OnlineSeq || domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) {
+			t.Fatalf("unready state precondition broken: %+v", got.Microsandbox)
+		}
+	case "stale":
+		if got.Microsandbox.CheckedAt == nil || got.Microsandbox.OnlineSeq == got.OnlineSeq || domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) {
+			t.Fatalf("stale state not expired (must be non-nil CheckedAt and epoch mismatch, effective-ready false): runnerSeq=%d status=%+v", got.OnlineSeq, got.Microsandbox)
+		}
 	}
 }
 
@@ -204,7 +216,7 @@ func TestSOPSandboxMicrosandboxRepositoryPreferenceAndConflict(t *testing.T) {
 	repos := []domain.RepositoryContext{{RepositoryID: "msb-r1"}, {RepositoryID: "msb-r2"}, {RepositoryID: "msb-r3"}}
 
 	// AC-10: identical non-empty preferred across repositories wins and skips model, ready or not.
-	for _, state := range []string{"ready", "unready", "missing"} {
+	for _, state := range []string{"ready", "unready", "missing", "stale"} {
 		setRunnerMSBReadiness(t, s, runner.ID, state)
 		profile, source, err := e.selectSOPSandbox(context.Background(), wf, &ec, repos, "", "", false)
 		if err != nil || profile.ID != msb.ID || !strings.Contains(source, "使用仓库首选沙箱") || calls != 0 {

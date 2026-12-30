@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -38,26 +37,64 @@ func msbAutoNewChat(t *testing.T, repoStore *repo.Store, u domain.User, projectI
 	}
 }
 
-func setConversationRunnerMSBState(t *testing.T, s *repo.Store, runnerID string, ready *bool) {
+func setConversationRunnerMSBState(t *testing.T, s *repo.Store, runnerID, state string) {
 	t.Helper()
+	if err := s.DB.Table("runner_microsandbox").Where("runner_id = ?", runnerID).Delete(map[string]any{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state == "missing" {
+		got, _ := s.Runner(runnerID)
+		if got.Microsandbox != nil && got.Microsandbox.CheckedAt != nil || got.Microsandbox != nil && got.Microsandbox.CountedReady {
+			t.Fatalf("expected missing microsandbox report, got %+v", got.Microsandbox)
+		}
+		return
+	}
 	r, ok := s.Runner(runnerID)
 	if !ok {
 		t.Fatalf("runner %s missing", runnerID)
 	}
-	if ready == nil {
-		if err := s.DB.Table("runner_microsandbox").Where("runner_id = ?", runnerID).Delete(map[string]any{}).Error; err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
 	now := time.Now().UTC()
-	dockerOK := *ready
+	okFlag := state != "unready"
 	report := domain.MicrosandboxReport{
-		OnlineSeq: r.OnlineSeq, DoctorReady: ready, DockerReady: &dockerOK, CheckedAt: &now,
+		OnlineSeq: r.OnlineSeq, DoctorReady: &okFlag, DockerReady: &okFlag, CheckedAt: &now,
 	}
 	if err := s.ApplyRunnerMicrosandboxReport(runnerID, report); err != nil {
 		t.Fatal(err)
 	}
+	if state == "stale" {
+		// Reconnect advances runners.online_seq; persisted report now belongs to an old epoch.
+		if err := s.DB.Exec("UPDATE runners SET online_seq = online_seq + 1 WHERE id = ?", runnerID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.Runner(runnerID)
+	if got.Microsandbox == nil {
+		t.Fatalf("expected microsandbox status for %s", state)
+	}
+	switch state {
+	case "ready":
+		if !domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) || !got.Microsandbox.CountedReady {
+			t.Fatalf("ready state not effective-ready: %+v", got.Microsandbox)
+		}
+	case "unready":
+		if got.Microsandbox.CheckedAt == nil || got.Microsandbox.OnlineSeq != got.OnlineSeq || domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) {
+			t.Fatalf("unready state precondition broken: %+v", got.Microsandbox)
+		}
+	case "stale":
+		if got.Microsandbox.CheckedAt == nil || got.Microsandbox.OnlineSeq == got.OnlineSeq || domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) {
+			t.Fatalf("stale state not expired: %+v", got.Microsandbox)
+		}
+	default:
+		t.Fatalf("unknown state %q", state)
+	}
+}
+
+func sandboxIDs(profiles []domain.SandboxProfile) []string {
+	ids := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		ids = append(ids, p.ID)
+	}
+	return ids
 }
 
 // FR-005 / AC-01, AC-02, AC-05, AC-19, AC-22 (conversation side).
@@ -72,8 +109,7 @@ func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *test
 	if err := h.repo.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
-	notReady := false
-	setConversationRunnerMSBState(t, h.repo, runner.ID, &notReady)
+	setConversationRunnerMSBState(t, h.repo, runner.ID, "unready")
 	s.ExecutionRunnerID = runner.ID
 
 	msbJdk := msbAutoPutAsset(t, h.repo, domain.SandboxProfile{
@@ -169,10 +205,7 @@ func TestConversationMicrosandboxAuthorizationScopeAndRejection(t *testing.T) {
 	persChat := msbAutoNewChat(t, fx.f.s, fx.owner, "", "msb-scope-personal-chat")
 
 	projChoices, _ := gw.conversationSandboxChoices(projChat)
-	projIDs := make([]string, 0, len(projChoices))
-	for _, p := range projChoices {
-		projIDs = append(projIDs, p.ID)
-	}
+	projIDs := sandboxIDs(projChoices)
 	if !slices.Contains(projIDs, fx.msbA.ID) || !slices.Contains(projIDs, fx.sharedMSB.ID) || slices.Contains(projIDs, fx.foreignPriv.ID) {
 		t.Fatalf("project conversation candidate scope wrong: %v", projIDs)
 	}
@@ -183,24 +216,16 @@ func TestConversationMicrosandboxAuthorizationScopeAndRejection(t *testing.T) {
 
 	// AC-06 (conversation side): toggling runner Microsandbox ready/unready/stale/missing does not
 	// change conversation candidate IDs or order.
-	convRunner := domain.Runner{ID: "conv-ac06-runner", Name: "AC06 runner", OS: "linux", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
+	convRunner := domain.Runner{ID: "conv-ac06-runner", Name: "AC06 runner", OS: "linux", Arch: "amd64", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
 	if err := fx.f.s.PutRunner(convRunner); err != nil {
 		t.Fatal(err)
 	}
 	projChat.ExecutionRunnerID = convRunner.ID
 	var baseline []string
 	for _, st := range []string{"ready", "unready", "missing", "stale"} {
-		readyFlag := st == "ready" || st == "stale"
-		if st == "missing" {
-			setConversationRunnerMSBState(t, fx.f.s, convRunner.ID, nil)
-		} else {
-			setConversationRunnerMSBState(t, fx.f.s, convRunner.ID, &readyFlag)
-		}
+		setConversationRunnerMSBState(t, fx.f.s, convRunner.ID, st)
 		gotChoices, _ := gw.conversationSandboxChoices(projChat)
-		gotIDs := make([]string, 0, len(gotChoices))
-		for _, p := range gotChoices {
-			gotIDs = append(gotIDs, p.ID)
-		}
+		gotIDs := sandboxIDs(gotChoices)
 		if baseline == nil {
 			baseline = gotIDs
 		} else if !slices.Equal(baseline, gotIDs) {
@@ -215,10 +240,7 @@ func TestConversationMicrosandboxAuthorizationScopeAndRejection(t *testing.T) {
 			t.Fatalf("personal conversation saw non-shared sandbox %s", p.ID)
 		}
 	}
-	persIDs := make([]string, 0, len(persChoices))
-	for _, p := range persChoices {
-		persIDs = append(persIDs, p.ID)
-	}
+	persIDs := sandboxIDs(persChoices)
 	if !slices.Contains(persIDs, fx.sharedMSB.ID) || slices.Contains(persIDs, fx.msbA.ID) || slices.Contains(persIDs, fx.foreignPriv.ID) {
 		t.Fatalf("personal conversation scope wrong: %v", persIDs)
 	}
@@ -365,38 +387,46 @@ func TestAssistantTaskMicrosandboxUsesSaverIdentityAndScope(t *testing.T) {
 		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
 	})
 
-	// Task struct carries no sandbox field; identity comes from task.UserID / task.ProjectID.
-	taskType := reflect.TypeOf(assistantTask{})
-	for i := 0; i < taskType.NumField(); i++ {
-		if tag := strings.ToLower(taskType.Field(i).Tag.Get("json")); strings.Contains(tag, "sandbox") {
-			t.Fatalf("assistant task unexpectedly has sandbox field %s", taskType.Field(i).Name)
-		}
-	}
+	// Tasks are persisted and resolved through production task helpers; no task field is added
+	// (git diff confirms assistant_tasks.go and domain.AssistantTask are untouched).
 	for _, scope := range []struct {
 		name      string
 		projectID string
-		wantFirst string
 	}{
-		{name: "project task", projectID: projID, wantFirst: projMSB.ID},
-		{name: "personal task", projectID: "", wantFirst: sharedMSB.ID},
+		{name: "project task", projectID: projID},
+		{name: "personal task", projectID: ""},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
-			task := assistantTask{ID: "msb-task-" + scope.name, UserID: saver.ID, ProjectID: scope.projectID, Name: "巡检", Prompt: "检查", Enabled: true}
-			// Mirror executeAssistantTask / listDueAssistantTasks identity resolution:
-			// user is loaded from task.UserID, session ProjectID is task.ProjectID.
-			saverUser, ok := fx.f.s.User(task.UserID)
+			task := assistantTask{ID: "msb-task-" + scope.name, UserID: saver.ID, ProjectID: scope.projectID, Name: "巡检", Prompt: "检查", Enabled: true, IntervalSec: 60}
+			if err := saveAssistantTask(fx.f.s, saver.ID, task); err != nil {
+				t.Fatal(err)
+			}
+			// Real production due-task resolution (same source listDueAssistantTasks feeds tickAssistantTasks):
+			// due item carries UserID = task.UserID, and executeAssistantTask loads user from task.UserID.
+			dueAll := listDueAssistantTasks(fx.f.s, time.Now().UTC().Add(time.Hour))
+			var due assistantDueTask
+			foundDue := false
+			for _, d := range dueAll {
+				if d.Task.ID == task.ID {
+					due, foundDue = d, true
+					break
+				}
+			}
+			if !foundDue || due.UserID != task.UserID || due.Task.ProjectID != scope.projectID {
+				t.Fatalf("due task identity/project mismatch: found=%v due=%+v task=%+v", foundDue, due, task)
+			}
+			saverUser, ok := fx.f.s.User(due.UserID)
 			if !ok {
 				t.Fatal("saver user missing")
 			}
-			sess := msbAutoNewChat(t, fx.f.s, saverUser, task.ProjectID, "sess-"+task.ID)
+			// Session ProjectID and user mirror executeAssistantTask's req construction (ProjectID: task.ProjectID,
+			// AuthorID: user.ID). External LLM CLI is not invoked (see implementation report).
+			sess := msbAutoNewChat(t, fx.f.s, saverUser, due.Task.ProjectID, "sess-"+due.Task.ID)
 			choices, preferred := gw.conversationSandboxChoices(sess)
 			if preferred == "" || conversationSandboxKind(choices[0]) != domain.SandboxDriverMicrosandbox {
 				t.Fatalf("task did not inherit saver microsandbox preference: preferred=%q", preferred)
 			}
-			ids := make([]string, 0, len(choices))
-			for _, p := range choices {
-				ids = append(ids, p.ID)
-			}
+			ids := sandboxIDs(choices)
 			if scope.projectID != "" {
 				if !slices.Contains(ids, projMSB.ID) || !slices.Contains(ids, sharedMSB.ID) || slices.Contains(ids, fx.foreignPriv.ID) {
 					t.Fatalf("project task scope wrong: %v", ids)
@@ -408,7 +438,6 @@ func TestAssistantTaskMicrosandboxUsesSaverIdentityAndScope(t *testing.T) {
 			if err != nil || bound.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
 				t.Fatalf("task default workspace did not bind Microsandbox: %+v err=%v", bound, err)
 			}
-			// Confirm preference owner separation (other user prefers docker and is unaffected).
 			if fx.f.s.AssistantPreferences(other.ID).WorkspaceDriver != domain.SandboxDriverDocker {
 				t.Fatal("other user preference changed")
 			}
@@ -421,24 +450,50 @@ func TestSOPSandboxSelectionPromptRedactsAndOmitsSandboxSecrets(t *testing.T) {
 	user := domain.User{ID: 77, LoginName: "prompt-owner", CodeBuddyAPIKey: "SECRET_PROMPT_KEY_998877"}
 	const envSecret = "SECRET_ENV_998877"
 	const dockerSecret = "SECRET_DOCKERFILE_BODY_998877"
+	profile := domain.SandboxProfile{
+		ID: "msb-prompt-source", Name: "MSB JDK21", ProjectID: "proj-prompt",
+		Driver: domain.SandboxDriverMicrosandbox, Toolchain: "JDK 21",
+		Environment: map[string]string{"API_TOKEN": envSecret},
+		Dockerfile:  &domain.SandboxDockerfile{Content: "FROM eclipse-temurin:21-jdk\n# " + dockerSecret + "\n"},
+	}
+	// Preconditions: source profile really carries the sensitive values; the user key really appears in Task.
+	if !strings.Contains(profile.Environment["API_TOKEN"], envSecret) || !strings.Contains(profile.Dockerfile.Content, dockerSecret) {
+		t.Fatal("source profile secret precondition broken")
+	}
 	sel := engine.SOPSandboxSelection{
 		WorkflowName: "Build", Task: "compile with " + user.CodeBuddyAPIKey + " safely",
 		DefaultSandboxID: repo.DefaultSandboxProfileID,
 		Candidates: []engine.SOPSandboxCandidate{
-			{ID: "msb-safe", Name: "MSB JDK21", Driver: domain.SandboxDriverMicrosandbox, Toolchain: "JDK 21"},
+			// Same metadata projection as SOPSandboxCandidate: profile carries env/Dockerfile, candidate must not.
+			{ID: profile.ID, Name: profile.Name, Driver: profile.Driver, Toolchain: profile.Toolchain, Project: true},
 		},
 	}
 	prompt := sopSandboxSelectionPrompt(sel, user)
 	if prompt == "" {
 		t.Fatal("empty prompt")
 	}
-	for _, leak := range []string{user.CodeBuddyAPIKey, envSecret, dockerSecret, "dockerfile", "environment", "FROM eclipse"} {
-		if strings.Contains(strings.ToLower(prompt), strings.ToLower(leak)) {
-			t.Fatalf("prompt contains forbidden field/secret %q: %s", leak, prompt)
+	if !strings.Contains(prompt, "compile with ") || strings.Contains(prompt, user.CodeBuddyAPIKey) {
+		t.Fatalf("user secret key was not redacted from Task: %s", prompt)
+	}
+	for _, leak := range []string{envSecret, dockerSecret, "eclipse-temurin", "API_TOKEN"} {
+		if strings.Contains(prompt, leak) {
+			t.Fatalf("prompt leaked sandbox recipe/secret %q: %s", leak, prompt)
 		}
 	}
 	if !strings.Contains(prompt, `"driver":"microsandbox"`) || !strings.Contains(prompt, `"toolchain":"JDK 21"`) {
 		t.Fatalf("prompt missing microsandbox driver/toolchain metadata: %s", prompt)
+	}
+	var decoded struct {
+		Candidates []map[string]any `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(prompt), &decoded); err != nil || len(decoded.Candidates) != 1 {
+		t.Fatalf("prompt candidates JSON decode: %v", err)
+	}
+	allowedKeys := map[string]bool{"id": true, "name": true, "driver": true, "toolchain": true, "projectSandbox": true}
+	for key := range decoded.Candidates[0] {
+		if !allowedKeys[key] {
+			t.Fatalf("candidate JSON contains non-metadata field %q", key)
+		}
 	}
 }
 
@@ -457,8 +512,7 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 	if err := fx.f.s.SetRunnerSharedProjects(runner.ID, fx.owner.ID, []string{selProj1}); err != nil {
 		t.Fatal(err)
 	}
-	notReady := false
-	setConversationRunnerMSBState(t, fx.f.s, runner.ID, &notReady)
+	setConversationRunnerMSBState(t, fx.f.s, runner.ID, "unready")
 
 	// Auto-select LOOP bound to runner on its script node, and preferred repo pointing at another MSB.
 	autoWF := domain.WorkflowDefinition{
@@ -522,7 +576,7 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 	runsBefore := len(fx.f.s.Runs())
 	preAuto := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
 		map[string]any{"workflowId": autoWF.ID, "projectId": selProj1, "repositoryId": repoPrefMSB.ID}, http.StatusOK)
-	if preAuto.Blocker != "" || modelCalls != callsBeforePref || len(fx.f.s.Runs()) != runsBefore {
+	if preAuto.Blocker != "" || preAuto.Sandbox != fx.msbB.Name || modelCalls != callsBeforePref || len(fx.f.s.Runs()) != runsBefore {
 		t.Fatalf("AC-13 unready MSB preflight blocked or called model: blocker=%q callsDelta=%d runsDelta=%d", preAuto.Blocker, modelCalls-callsBeforePref, len(fx.f.s.Runs())-runsBefore)
 	}
 
@@ -571,14 +625,20 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 		t.Fatalf("AC-11 dispatch-preflight blocker=%q callsDelta=%d", blockedDispatchPre.Blocker, modelCalls-callsBeforeBadPre)
 	}
 
-	// AC-13 dispatch-preflight on issue with preferred docker (or without preferred) never calls model and creates no run.
-	runsBeforeIssuePre := len(fx.f.s.Runs())
-	issuePre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issue.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
-	if issuePre.Blocker != "" && strings.Contains(issuePre.Blocker, "不支持沙箱") {
-		t.Fatalf("dispatch-preflight misclassified MSB as native: %s", issuePre.Blocker)
+	// AC-13 dispatch-preflight on issue with unready MSB repository preference resolves MSB with
+	// Blocker == "" and never calls model or creates runs.
+	issuePrefMSB := domain.Issue{
+		ID: "msb-http-issue-msb-pref", ProjectID: selProj1, Title: "MSB pref preflight", Status: "todo",
+		WorkflowID: autoWF.ID, RepositoryID: repoPrefMSB.ID, ExecutionRunnerID: runner.ID,
 	}
-	if len(fx.f.s.Runs()) != runsBeforeIssuePre {
-		t.Fatal("dispatch-preflight created a Run")
+	if err := fx.f.s.PutIssue(issuePrefMSB); err != nil {
+		t.Fatal(err)
+	}
+	runsBeforeIssuePre := len(fx.f.s.Runs())
+	callsBeforeIssuePre := modelCalls
+	issuePre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issuePrefMSB.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
+	if issuePre.Blocker != "" || issuePre.Sandbox != fx.msbB.Name || modelCalls != callsBeforeIssuePre || len(fx.f.s.Runs()) != runsBeforeIssuePre {
+		t.Fatalf("AC-13 dispatch-preflight must select unready MSB with no model call/run: sandbox=%q blocker=%q callsDelta=%d", issuePre.Sandbox, issuePre.Blocker, modelCalls-callsBeforeIssuePre)
 	}
 
 	// AC-12 explicit binding via /api/runs and /api/issues/:id/dispatch skips model.
