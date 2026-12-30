@@ -291,7 +291,7 @@ test('flow editor handles artifact/list editors and saves workflow changes', asy
 test('LOOP browser verification defaults off and saves the switch value', async (t) => {
   const app = await loadApp();
   t.after(app.close);
-  app.evaluate(`switchView('flow');state.workflow=clone(state.data.workflows[0]);markWorkflowClean();renderAll()`);
+  app.evaluate(`switchView('flow');state.workflow={...clone(state.data.workflows[0]),sandboxProfileId:'sandbox-1'};markWorkflowClean();renderAll()`);
   const toggle = app.document.querySelector('#workflowBrowserVerification');
   assert.equal(toggle.checked, false);
   assert.equal(toggle.disabled, false);

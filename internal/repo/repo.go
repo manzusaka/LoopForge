@@ -212,6 +212,12 @@ type Store struct {
 	*EvolutionRepo
 }
 
+// WithDB returns a Store view whose repositories all query through db (such as
+// an active transaction handle) instead of borrowing pool connections.
+func (s *Store) WithDB(db *gorm.DB) *Store {
+	return newStore(db)
+}
+
 // newStore wires the shared deps and every cross-domain pointer. Domains have
 // no cycles, so a single construction pass is enough.
 func newStore(db *gorm.DB) *Store {

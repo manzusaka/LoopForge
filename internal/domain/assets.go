@@ -351,6 +351,18 @@ func ConversationSandboxDriver(driver string) bool {
 	}
 }
 
+// SelectionSandboxDriver reports whether a sandbox profile may be selected as
+// a LOOP or project repository sandbox: isolated drivers including Microsandbox,
+// never the unisolated runtime "local" driver or an unknown driver.
+func SelectionSandboxDriver(driver string) bool {
+	switch strings.TrimSpace(driver) {
+	case SandboxDriverDocker, SandboxDriverMicrosandbox, SandboxDriverNative, SandboxDriverSeatbelt, SandboxDriverBwrap:
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateFrozenSandbox validates settings carried by a frozen run or task.
 // The removed local driver would run unisolated.
 func ValidateFrozenSandbox(profile SandboxProfile) error {

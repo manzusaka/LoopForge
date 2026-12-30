@@ -41,8 +41,27 @@ async function toggleShare(kind,id,targetShared){
     })))return;
     if(kind==='agent'&&!full.shared&&(full.skills||[]).length)state.data.skills=await api('/api/skills',{silent:true});
     if(kind==='agent'&&!await confirmRoleSharing({...full,shared:!full.shared},full))return;
-    const saved=await api(kind==='workflow'?'/api/workflows':'/api/agents',{method:'PUT',body:JSON.stringify({...full,shared:!full.shared})});
+    const sandboxConfirmOptions=()=>({title:lfT('确认共享沙箱','Confirm sandbox sharing'),message:lfT('其他项目将可以使用该沙箱。','Other projects will be able to use this sandbox.'),confirmText:lfT('确认共享并保存','Share sandbox and save'),cancelText:lfT('取消','Cancel'),info:true});
+    let confirmSandboxShare=false;
+    if(kind==='workflow'&&!full.shared&&!full.autoSelectSandbox&&full.sandboxProfileId){
+      const box=(state.data.sandboxes||[]).find(s=>s.id===full.sandboxProfileId);
+      if(box&&!box.shared){
+        if(!(await afConfirm(sandboxConfirmOptions())))return;
+        confirmSandboxShare=true;
+      }
+    }
+    const targetPath=kind==='workflow'?'/api/workflows':'/api/agents';
+    let payload={...full,shared:!full.shared,...(confirmSandboxShare?{confirmShareSandbox:true}:{})};
+    let saved;
+    try{saved=await api(targetPath,{method:'PUT',body:JSON.stringify(payload)})}
+    catch(err){
+      if(kind!=='workflow'||err?.code!=='sandbox-share-confirmation-required')throw err;
+      if(!(await afConfirm(sandboxConfirmOptions())))return;
+      confirmSandboxShare=true;
+      saved=await api(targetPath,{method:'PUT',body:JSON.stringify({...payload,confirmShareSandbox:true})});
+    }
     replaceCatalogItem(kind,saved);
+    if(kind==='workflow'&&confirmSandboxShare&&saved.sandboxProfileId)(state.data.sandboxes||[]).forEach(box=>{if(box.id===saved.sandboxProfileId)box.shared=true});
     if(kind==='agent'&&saved.shared){(state.data.rules||[]).forEach(item=>{if((saved.rules||[]).includes(item.id)&&item.projectId===saved.projectId)item.shared=true});(state.data.skills||[]).forEach(item=>{if((saved.skills||[]).includes(item.id)&&item.projectId===saved.projectId)item.shared=true})}
     if(kind==='workflow'&&saved.shared){const roleIDs=new Set((saved.nodes||[]).filter(n=>n.type==='agent'&&n.agentId).map(n=>n.agentId));(state.data.agents||[]).forEach(agent=>{if(!roleIDs.has(agent.id)||agent.projectId!==saved.projectId)return;agent.shared=true;(state.data.rules||[]).forEach(item=>{if((agent.rules||[]).includes(item.id)&&item.projectId===agent.projectId)item.shared=true});(state.data.skills||[]).forEach(item=>{if((agent.skills||[]).includes(item.id)&&item.projectId===agent.projectId)item.shared=true})})}
     kind==='workflow'?renderSOPCatalog():renderAgents();

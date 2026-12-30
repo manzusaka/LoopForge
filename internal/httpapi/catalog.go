@@ -20,6 +20,7 @@ import (
 	"agentflow/internal/runtime"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type catalogHandlers struct {
@@ -122,12 +123,8 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 	} else if exists {
 		v.PreferredSandboxID = existing.PreferredSandboxID
 	}
-	if id := v.PreferredSandboxID; id != "" && (body.PreferredSandboxID != nil || v.ProjectID != existing.ProjectID) {
-		profile, err := h.repo.ConversationSandbox(v.ProjectID, id)
-		if err != nil || profile.Privileged {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "请选择本项目或共享的非特权沙箱"})
-			return
-		}
+	if !h.validateRepositoryPreferredSandbox(c, v.ProjectID, v.PreferredSandboxID) {
+		return
 	}
 	if v.WorkBranchNaming != nil {
 		naming, err := repo.NormalizeRepositoryWorkBranchNaming(*v.WorkBranchNaming)
@@ -1192,7 +1189,7 @@ func (h *catalogHandlers) sandboxes(c *gin.Context) {
 		if !v.Shared && (reserved || exists && existing.Shared) {
 			// 内置默认沙箱沿用 dev 的取消共享保护（AC-18）。
 			if reserved || h.sharedWorkflowUsesSandbox(v.ID) {
-				c.JSON(http.StatusConflict, map[string]string{"error": lang.Text("该沙箱仍被共享 LOOP 引用，不能取消共享", "This sandbox is still referenced by a shared LOOP and cannot be unshared.")})
+				c.JSON(http.StatusConflict, map[string]string{"error": lang.Text("该沙箱正在被共享 LOOP 引用，请先解除引用或取消相关 LOOP 的共享。", "This sandbox is referenced by a shared LOOP. Remove the reference or unshare the related LOOPs first.")})
 				return
 			}
 			// Q6：已发布共享定时任务依赖时阻止取消共享。
@@ -1392,8 +1389,17 @@ func (h *catalogHandlers) workflows(c *gin.Context) {
 		return
 	}
 	if c.Request.Method == http.MethodPut {
+		// WorkflowDefinition has UnmarshalJSON, so embedding it in a shadow struct
+		// would swallow sibling transport fields. Parse confirmShareSandbox first.
+		var confirmBody struct {
+			ConfirmShareSandbox bool `json:"confirmShareSandbox"`
+		}
+		if !peekJSON(c, &confirmBody) {
+			return
+		}
 		var v domain.WorkflowDefinition
 		if decode(c, &v) && v.ID != "" {
+			confirmShareSandbox := confirmBody.ConfirmShareSandbox
 			v.Sharing = nil
 			needsNotificationAccess := len(v.Notifications) > 0
 			for _, node := range v.Nodes {
@@ -1514,9 +1520,15 @@ func (h *catalogHandlers) workflows(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
-			if err := h.repo.ValidateWorkflowSharing(v); err != nil {
-				c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			sharePrivateSandbox, ok := h.validateWorkflowSandboxBinding(c, v, previousProjectID, confirmShareSandbox)
+			if !ok {
 				return
+			}
+			if !sharePrivateSandbox {
+				if err := h.repo.ValidateWorkflowSharing(v); err != nil {
+					c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
 			}
 			if v.Version == 0 {
 				v.Version = 1
@@ -1544,7 +1556,20 @@ func (h *catalogHandlers) workflows(c *gin.Context) {
 					v.Sharing = &domain.WorkflowSharing{By: name}
 				}
 			}
-			if err := h.repo.PutWorkflow(v); err != nil {
+			if sharePrivateSandbox {
+				err := h.repo.PutWorkflowWithSharedSandbox(v, v.SandboxProfileID, func(tx *gorm.DB, profile domain.SandboxProfile) error {
+					txDeps := *h.deps
+					txDeps.repo = h.repo.WithDB(tx)
+					if !txDeps.canShareSandboxProfile(c, profile) {
+						return sandboxShareForbiddenError(c)
+					}
+					return nil
+				})
+				if err != nil {
+					respondWorkflowSaveError(c, err)
+					return
+				}
+			} else if err := h.repo.PutWorkflow(v); err != nil {
 				respondWorkflowSaveError(c, err)
 				return
 			}

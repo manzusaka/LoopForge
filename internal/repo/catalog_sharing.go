@@ -1,10 +1,14 @@
 package repo
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
+	"agentflow/internal/apperr"
 	"agentflow/internal/domain"
+
+	"gorm.io/gorm"
 )
 
 // PutAgentWithSharing preserves the catalog save path: a shared agent shares
@@ -130,6 +134,43 @@ func (r *CatalogRepo) ValidateWorkflowSharing(v domain.WorkflowDefinition) error
 		return fmt.Errorf("共享 LOOP 只能使用已共享的沙箱")
 	}
 	return nil
+}
+
+// PutWorkflowWithSharedSandbox saves a shared LOOP together with sharing its
+// private sandbox in one transaction. recheck re-validates the caller's
+// permission to share the sandbox inside the transaction after locking the row.
+func (r *CatalogRepo) PutWorkflowWithSharedSandbox(v domain.WorkflowDefinition, sandboxID string, recheck func(*gorm.DB, domain.SandboxProfile) error) error {
+	sandboxID = strings.TrimSpace(sandboxID)
+	return r.DB.Transaction(func(tx *gorm.DB) error {
+		catalog := *r
+		catalog.deps = &deps{DB: tx}
+		var lockedRow struct{ ID string }
+		if err := catalog.locking(catalog.DB.Table("sandboxes")).Select("id").Where("id = ?", sandboxID).Take(&lockedRow).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("sandbox profile %q not found", sandboxID)
+			}
+			return err
+		}
+		profile, ok := catalog.Sandbox(sandboxID)
+		if !ok {
+			return fmt.Errorf("sandbox profile %q not found", sandboxID)
+		}
+		if !profile.Shared {
+			if recheck != nil {
+				if err := recheck(tx, profile); err != nil {
+					if _, ok := apperr.As(err); ok {
+						return err
+					}
+					return apperr.New(apperr.Forbidden, err.Error()).With("code", "sandbox-share-forbidden")
+				}
+			}
+			profile.Shared = true
+			if err := catalog.PutSandbox(profile); err != nil {
+				return err
+			}
+		}
+		return catalog.putWorkflow(v, false)
+	})
 }
 
 // ShareWorkflow shares a stored LOOP through the catalog save path. Repeating

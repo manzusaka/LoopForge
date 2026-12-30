@@ -141,8 +141,8 @@ test('the LOOP wizard localizes built-in sandbox labels and keeps project copy i
   assert.equal(card('project-template').querySelector('p').textContent, description);
   assert.equal(card('project-template').querySelector('small').textContent, 'Recommended · 1 step');
   const option = (id) => window.document.querySelector(`#sopCreateSandbox option[value="${id}"]`).textContent;
-  assert.equal(option('generic-docker'), 'Docker sandbox · Shared');
-  assert.equal(option('project-sandbox'), 'Docker 验证');
+  assert.equal(option('generic-docker'), 'Docker sandbox · Docker · Shared');
+  assert.equal(option('project-sandbox'), 'Docker 验证 · Docker');
 
   app.evaluate(`document.querySelector('#sopTemplateChoices input[value="project-template"]').click(); setSOPWizardStep(3)`);
   const summary = window.document.querySelector('#sopCreateSummary');

@@ -109,6 +109,47 @@ function repoBranchNamingPayload(form){
   const prefix=fields.workBranchPrefix.value;
   return {mode:'prefix',prefix:prefix==='custom'?fields.workBranchCustomPrefix.value.trim():prefix};
 }
+function repoPreferredSandboxCandidates(projectId){
+  return (state.data.sandboxes||[]).filter(profile=>profile&&profile.id&&(profile.shared||profile.projectId===projectId||!profile.projectId)&&!profile.privileged&&['docker','microsandbox','native','seatbelt','bwrap'].includes(profile.driver));
+}
+function syncRepoDrawerSandboxHint(){
+  const f=$('#repoDrawerForm'),select=f?.elements?.preferredSandboxId,hint=$('#repoDrawerMicrosandboxHint'),def=$('#repoDrawerDefaultSandboxHint');
+  if(!hint)return;
+  const sid=select?.value||'';
+  const optionDisabled=select?.selectedOptions?.[0]?.disabled;
+  const profile=sid&&!optionDisabled?(state.data.sandboxes||[]).find(p=>p.id===sid):null;
+  const isMsb=profile?.driver==='microsandbox';
+  hint.textContent=lfT('仅支持已就绪的 Microsandbox 执行机器。','Only ready Microsandbox execution machines are supported.');
+  hint.hidden=!isMsb;
+  if(def)def.hidden=isMsb;
+}
+function renderRepoPreferredSandboxOptions(projectId,preferredId){
+  const f=$('#repoDrawerForm'),sandbox=f?.elements?.preferredSandboxId;
+  if(!sandbox)return;
+  const available=repoPreferredSandboxCandidates(projectId),preferred=preferredId||'';
+  sandbox.innerHTML='';
+  const add=(text,value,disabled=false)=>{
+    const option=new Option(text,value);
+    option.disabled=disabled;
+    option.setAttribute('data-i18n-skip','');
+    sandbox.add(option);
+  };
+  add(lfT('跟随 LOOP 的设置','Use the LOOP setting'),'');
+  available.forEach(profile=>{
+    const label=typeof sopSandboxOptionLabel==='function'?sopSandboxOptionLabel(profile,projectId):`${profile.name||profile.id}`;
+    add(label,profile.id);
+  });
+  if(preferred&&!available.some(profile=>profile.id===preferred))add(lfT(`已不可用 · ${preferred}`,`Unavailable · ${preferred}`),preferred,true);
+  sandbox.value=preferred;
+  syncRepoDrawerSandboxHint();
+}
+async function refreshRepoDrawerSandboxes(projectId,preferredId){
+  try{
+    const scoped=await api('/api/sandboxes?projectId='+encodeURIComponent(projectId),{silent:true});
+    if(Array.isArray(scoped))state.data.sandboxes=typeof mergeProjectSandboxes==='function'?mergeProjectSandboxes(state.data.sandboxes,projectId,scoped):scoped;
+  }catch{}
+  renderRepoPreferredSandboxOptions(projectId,preferredId);
+}
 function openRepoDrawer(repoId=''){
   const projectId=state.projectAdminDetailId;
   const project=(state.data.projects||[]).find(p=>p.id===projectId);
@@ -126,12 +167,7 @@ function openRepoDrawer(repoId=''){
   f.elements.name.value=repo?.name||'';
   f.elements.defaultBranch.value=repo?.defaultBranch||'main';
   f.elements.integrateBranch.value=repo?.integrateBranch||'';
-  const sandbox=f.elements.preferredSandboxId;
-  const available=(state.data.sandboxes||[]).filter(profile=>(profile.shared||profile.projectId===projectId)&&!profile.privileged&&['docker','native','seatbelt','bwrap'].includes(profile.driver));
-  const preferred=repo?.preferredSandboxId||'';
-  sandbox.innerHTML=`<option value="">${lfT('跟随 LOOP 的设置','Use the LOOP setting')}</option>`+available.map(profile=>`<option value="${escapeHTML(profile.id)}" data-i18n-skip>${escapeHTML(typeof sopSandboxLabel==='function'?sopSandboxLabel(profile):(profile.name||profile.id))}</option>`).join('');
-  if(preferred&&!available.some(profile=>profile.id===preferred))sandbox.insertAdjacentHTML('beforeend',`<option value="${escapeHTML(preferred)}">${escapeHTML(lfT(`已不可用 · ${preferred}`,`Unavailable · ${preferred}`))}</option>`);
-  sandbox.value=preferred;
+  renderRepoPreferredSandboxOptions(projectId,repo?.preferredSandboxId||'');
   fillRepoBranchNaming(f,repo?.workBranchNaming);
   f.elements.localPath.value=repo?.localPath||'';
   $('#repoDrawerAdvanced').open=!!repo?.localPath;
@@ -186,6 +222,12 @@ async function saveRepoDrawer(e){
   if(!info){repoDrawerError(true);f.elements.repoUrl.focus();return}
   const projectId=repoDrawerState.projectId,project=(state.data.projects||[]).find(p=>p.id===projectId);
   if(!project)return toast('请先保存项目','warn');
+  const prefSelect=f.elements.preferredSandboxId,preferredValue=prefSelect?.value||'';
+  if(preferredValue&&(prefSelect.selectedOptions?.[0]?.disabled||!repoPreferredSandboxCandidates(projectId).some(p=>p.id===preferredValue))){
+    toast(lfT('首选沙箱已不可用，请重新选择或改为「跟随 LOOP 的设置」。','The preferred sandbox is no longer available. Choose another sandbox or follow the LOOP setting.'),'warn');
+    await refreshRepoDrawerSandboxes(projectId,preferredValue);
+    return;
+  }
   const makeDefault=$('#repoDrawerDefault').classList.contains('on'),payload=repoDrawerPayload(f,info),editing=!!payload.id;
   if(payload.workBranchNaming.mode==='prefix'&&f.elements.workBranchPrefix.value==='custom'&&!payload.workBranchNaming.prefix){
     f.elements.workBranchCustomPrefix.focus();
@@ -215,12 +257,18 @@ async function saveRepoDrawer(e){
     renderAll();
     refreshProjectAdminRepos(repo.id);
     toast(defaultError||(editing?'仓库已保存':`仓库已添加${makeDefault&&!wasDefault?'，并设为默认':''}`),defaultError?'err':'ok');
-  }catch(err){toast(err.message,'err')}
+  }catch(err){
+    if(err?.code==='sandbox-reference-unavailable'){
+      await refreshRepoDrawerSandboxes(projectId,f.elements.preferredSandboxId?.value||'');
+      toast(lfT('所选首选沙箱已不可用，请重新选择或改为「跟随 LOOP 的设置」。','The selected preferred sandbox is no longer available. Please choose another sandbox or follow the LOOP setting.'),'err');
+    }else toast(err.message,'err');
+  }
   finally{repoDrawerState.saving=false;const btn=$('#repoDrawerSave');if(btn)btn.disabled=false}
 }
 function bindRepoDrawer(){
   const f=$('#repoDrawerForm');if(!f||f.dataset.bound)return;f.dataset.bound='true';
   f.onsubmit=saveRepoDrawer;
+  f.elements.preferredSandboxId?.addEventListener('change',syncRepoDrawerSandboxHint);
   f.elements.repoUrl.addEventListener('input',syncRepoDrawerDetect);
   f.elements.name.addEventListener('input',()=>{repoDrawerState.nameTouched=!!f.elements.name.value.trim();syncRepoDrawerDetect()});
   f.elements.workBranchNamingMode.addEventListener('change',()=>syncRepoBranchNaming(f));
