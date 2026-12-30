@@ -124,6 +124,11 @@ func (e *Engine) planAutoAssignCandidate(candidate *autoAssignCandidate, wf doma
 }
 
 func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) bool {
+	if driver == domain.SandboxDriverMicrosandbox {
+		// 通用在线、仓库、凭据与执行器条件已在候选收集和 planAutoAssignCandidate 中校验；
+		// Microsandbox 机器兼容与就绪准入交 FR-006，不在选型/预检/排队可达性里按 native 过滤。
+		return true
+	}
 	if c.runner.ID == "" {
 		if driver == domain.SandboxDriverDocker {
 			return !e.executes() || runtime.DockerReady()
