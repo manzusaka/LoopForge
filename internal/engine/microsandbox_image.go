@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,18 +14,18 @@ import (
 
 // msbRunEventQueue serializes run event/observation writes off the caller or WS
 // reader goroutine (progress callbacks must never block the runner control
-// socket), and drains fully before the preparation helper returns.
+// socket), and drains fully before the preparation helper returns. enqueue is
+// O(1) non-blocking via a capacity-1 wake channel.
 type msbRunEventQueue struct {
 	mu     sync.Mutex
-	cond   *sync.Cond
+	wake   chan struct{}
 	items  []func()
 	closed bool
 	done   chan struct{}
 }
 
 func newMSBRunEventQueue() *msbRunEventQueue {
-	q := &msbRunEventQueue{done: make(chan struct{})}
-	q.cond = sync.NewCond(&q.mu)
+	q := &msbRunEventQueue{wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go q.run()
 	return q
 }
@@ -33,36 +34,43 @@ func (q *msbRunEventQueue) run() {
 	defer close(q.done)
 	for {
 		q.mu.Lock()
-		for len(q.items) == 0 && !q.closed {
-			q.cond.Wait()
-		}
-		if len(q.items) == 0 && q.closed {
+		if len(q.items) > 0 {
+			fn := q.items[0]
+			q.items[0] = nil
+			q.items = q.items[1:]
 			q.mu.Unlock()
+			fn()
+			continue
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
 			return
 		}
-		fn := q.items[0]
-		q.items[0] = nil
-		q.items = q.items[1:]
-		q.mu.Unlock()
-		fn()
+		<-q.wake
 	}
 }
 
 func (q *msbRunEventQueue) push(fn func()) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return
+	if !q.closed {
+		q.items = append(q.items, fn)
 	}
-	q.items = append(q.items, fn)
-	q.cond.Signal()
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (q *msbRunEventQueue) closeAndDrain() {
 	q.mu.Lock()
 	q.closed = true
-	q.cond.Broadcast()
 	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
 	<-q.done
 }
 
@@ -76,14 +84,34 @@ type msbStageState struct {
 	reuseEmitted bool
 }
 
-// bridgeMSBImageProgress converts Runner/control progress callbacks into
-// e.observe telemetry and workspace.msb_* run events (AC-15). It never emits
-// simulated percentages or numbers, and reuse hits report only reuse.
+func (st *msbStageState) sawAnyStage() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.sawBuild || st.sawImport
+}
+
+func (st *msbStageState) failureStage() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.stage == "msb_build" && !st.sawImport {
+		return "msb_build"
+	}
+	return "msb_import"
+}
+
+// bridgeMSBImageProgress converts Microsandbox progress callbacks into
+// e.observe telemetry and workspace.msb_* run events (AC-15) while forwarding
+// every progress update to any pre-existing observer on ctx (e.g. the
+// assistant's session.Notify bridge) so chat UI shows real stages or reuse.
 func (e *Engine) bridgeMSBImageProgress(ctx context.Context, runID, nodeID string) (context.Context, *msbStageState, *msbRunEventQueue) {
+	prevObs := runtime.DockerBuildProgressObserver(ctx)
 	st := &msbStageState{}
 	q := newMSBRunEventQueue()
 	obs := func(u domain.WorkspaceImageBuildProgress) {
-		if u.Tool != "workspace_image_prepare" {
+		if prevObs != nil {
+			prevObs(u)
+		}
+		if u.Tool != runtime.MSBProgressTool {
 			return
 		}
 		st.mu.Lock()
@@ -91,17 +119,17 @@ func (e *Engine) bridgeMSBImageProgress(ctx context.Context, runID, nodeID strin
 		case strings.HasPrefix(u.Step, "复用") && !st.reuseEmitted:
 			st.reuseEmitted = true
 			q.push(func() {
-				e.AppendRunEvent(runID, "workspace.msb_image.reused", "复用 Microsandbox 镜像")
+				e.AppendRunEvent(runID, "workspace.msb_image.reused", runtime.MSBStepReuse)
 				e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.image.ready", Phase: "finish", Message: "已复用本机 Microsandbox 镜像"})
 			})
-		case !u.Done && u.Step == "本地构建镜像" && !st.sawBuild && !st.reuseEmitted:
+		case !u.Done && u.Step == runtime.MSBStepBuild && !st.sawBuild && !st.reuseEmitted:
 			st.sawBuild = true
 			st.stage = "msb_build"
 			q.push(func() {
-				e.AppendRunEvent(runID, "workspace.msb_build.started", "本地构建镜像")
-				e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.image.building", Phase: "start", Message: "本地构建镜像"})
+				e.AppendRunEvent(runID, "workspace.msb_build.started", runtime.MSBStepBuild)
+				e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.image.building", Phase: "start", Message: runtime.MSBStepBuild})
 			})
-		case !u.Done && u.Step == "导入 Microsandbox 镜像" && !st.sawImport && !st.reuseEmitted:
+		case !u.Done && u.Step == runtime.MSBStepImport && !st.sawImport && !st.reuseEmitted:
 			if st.sawBuild && !st.buildDone {
 				st.buildDone = true
 				q.push(func() {
@@ -111,8 +139,8 @@ func (e *Engine) bridgeMSBImageProgress(ctx context.Context, runID, nodeID strin
 			st.sawImport = true
 			st.stage = "msb_import"
 			q.push(func() {
-				e.AppendRunEvent(runID, "workspace.msb_import.started", "导入 Microsandbox 镜像")
-				e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.image.importing", Phase: "start", Message: "导入 Microsandbox 镜像"})
+				e.AppendRunEvent(runID, "workspace.msb_import.started", runtime.MSBStepImport)
+				e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.image.importing", Phase: "start", Message: runtime.MSBStepImport})
 			})
 		case u.Done && !u.Failed && !st.reuseEmitted:
 			if st.sawImport && !st.importDone {
@@ -133,23 +161,40 @@ func (e *Engine) bridgeMSBImageProgress(ctx context.Context, runID, nodeID strin
 	return runtime.WithDockerBuildProgress(ctx, obs), st, q
 }
 
-func (st *msbStageState) failureStage() string {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.stage == "msb_build" && !st.sawImport {
-		return "msb_build"
+func msbStageKeyForError(err error, fallback string) string {
+	var imgErr *runtime.MicrosandboxImageError
+	if errors.As(err, &imgErr) {
+		if imgErr.Stage == "build" {
+			return "msb_build"
+		}
+		return "msb_import"
 	}
-	return "msb_import"
+	return fallback
+}
+
+func msbStageKeyFromPayload(payload json.RawMessage, fallback string) string {
+	if len(payload) == 0 {
+		return fallback
+	}
+	var meta struct {
+		Stage string `json:"stage"`
+	}
+	if json.Unmarshal(payload, &meta) == nil && meta.Stage != "" {
+		if meta.Stage == "build" {
+			return "msb_build"
+		}
+		return "msb_import"
+	}
+	return fallback
 }
 
 func (e *Engine) emitMSBFailureEvents(runID, nodeID, stageKey, msg string) {
 	e.AppendRunEvent(runID, "workspace."+stageKey+".failed", msg)
-	level := "error"
 	name := "sandbox.image.importing"
 	if stageKey == "msb_build" {
 		name = "sandbox.image.building"
 	}
-	e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: name, Phase: "finish", Level: level, Message: msg})
+	e.observe(runID, nodeID, domain.TelemetryEvent{Category: "sandbox", Name: name, Phase: "finish", Level: "error", Message: msg})
 }
 
 func localMSBRecipe(profile domain.SandboxProfile, resources runtime.SandboxResources) domain.DockerfileDefinition {
@@ -171,14 +216,40 @@ func (e *Engine) prepareLocalMicrosandboxImage(ctx context.Context, runID string
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return context.Canceled
 		}
-		msg := err.Error()
-		e.emitMSBFailureEvents(runID, "", st.failureStage(), msg)
-		return errors.New(msg)
+		e.emitMSBFailureEvents(runID, "", msbStageKeyForError(err, st.failureStage()), err.Error())
+		return err
 	}
 	if ctx.Err() != nil {
 		return context.Canceled
 	}
 	return nil
+}
+
+// requestWorkspacePrepareRPC runs the Runner workspace Prepare RPC with
+// Microsandbox progress bridging (so progress comes from Runner's actual
+// sandbox-creation branch after it checks reusable running sandboxes). Only
+// emits msb failure run events when image stage progress was actually observed.
+func (e *Engine) requestWorkspacePrepareRPC(ctx context.Context, run domain.Run, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+	isMSB := request.Sandbox != nil && domain.SandboxDriverKey(request.Sandbox.Profile.Driver) == domain.SandboxDriverMicrosandbox
+	if !isMSB {
+		return e.requestWorkspaceCheckpoint(ctx, run, request)
+	}
+	progressCtx, st, q := e.bridgeMSBImageProgress(ctx, run.ID, "")
+	response, err := e.requestWorkspaceCheckpoint(progressCtx, run, request)
+	q.closeAndDrain()
+
+	canceled := ctx.Err() != nil || errors.Is(err, context.Canceled)
+	msg := strings.TrimSpace(response.Error)
+	if msg == "" && err != nil {
+		msg = err.Error()
+	}
+	if canceled || msg == "" || !st.sawAnyStage() {
+		return response, err
+	}
+	// Use stage carried in structured error payload if present, else stage from progress.
+	stageKey := msbStageKeyFromPayload(response.Payload, st.failureStage())
+	e.emitMSBFailureEvents(run.ID, "", stageKey, msg)
+	return response, err
 }
 
 // ensureMicrosandboxImageBeforeEnvironment prepares a Microsandbox target on
@@ -233,12 +304,7 @@ func (e *Engine) ensureMicrosandboxImageBeforeEnvironment(ctx context.Context, r
 		return context.Canceled
 	}
 	if msg != "" {
-		e.emitMSBFailureEvents(run.ID, nodeID, st.failureStage(), msg)
-		return errors.New(msg)
-	}
-	if rpcErr != nil {
-		msg = rpcErr.Error()
-		e.emitMSBFailureEvents(run.ID, nodeID, st.failureStage(), msg)
+		e.emitMSBFailureEvents(run.ID, nodeID, msbStageKeyFromPayload(response.Payload, st.failureStage()), msg)
 		return errors.New(msg)
 	}
 	return nil

@@ -1,0 +1,165 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/runtime"
+)
+
+// S1: bridgeMSBImageProgress must forward updates to the existing observer
+// (chat session.Notify via withAssistantDockerBuildProgress) in addition to
+// writing run events/telemetry.
+func TestMSBBridgeForwardsToExistingObserver(t *testing.T) {
+	e, store := newRecoveryEngine(t)
+	run := domain.Run{ID: "bridge-fwd-run", Status: "running"}
+	if err := store.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var prev []domain.WorkspaceImageBuildProgress
+	ctx := runtime.WithDockerBuildProgress(context.Background(), func(u domain.WorkspaceImageBuildProgress) {
+		mu.Lock()
+		prev = append(prev, u)
+		mu.Unlock()
+	})
+	wrapped, _, q := e.bridgeMSBImageProgress(ctx, run.ID, "n1")
+	obs := runtime.DockerBuildProgressObserver(wrapped)
+	obs(domain.WorkspaceImageBuildProgress{ID: "b1", Step: "本地构建镜像", Tool: "workspace_image_prepare"})
+	obs(domain.WorkspaceImageBuildProgress{ID: "i1", Step: "导入 Microsandbox 镜像", Tool: "workspace_image_prepare"})
+	q.closeAndDrain()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(prev) != 2 || prev[0].Step != "本地构建镜像" || prev[1].Step != "导入 Microsandbox 镜像" {
+		t.Fatalf("previous progress observer not forwarded to: %+v", prev)
+	}
+}
+
+// S5 + S1: remote conversation Prepare path uses a single Prepare RPC (no extra
+// prepare_image RPC before checking reusable running sandbox on Runner), and
+// streams chat progress + msb run events from that Prepare RPC.
+func TestConversationRemotePrepareSingleRPCProgressAC15AndAC01(t *testing.T) {
+	e, store := newRecoveryEngine(t)
+	run := setupMSBRunnerRun(t, e, store, "conv-remote-msb", domain.RunnerVersionMicrosandboxImagePrep)
+	var ops []string
+	e.WorkspaceCheckpointTransport = func(ctx context.Context, r domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+		ops = append(ops, req.Operation)
+		obs := runtime.DockerBuildProgressObserver(ctx)
+		if obs != nil {
+			obs(domain.WorkspaceImageBuildProgress{ID: "b", Step: "本地构建镜像", Tool: "workspace_image_prepare"})
+			obs(domain.WorkspaceImageBuildProgress{ID: "i", Step: "导入 Microsandbox 镜像", Tool: "workspace_image_prepare"})
+		}
+		return domain.RunnerWorkspaceResponse{Status: 200, Payload: mustJSON(t, runtime.WorkspacePreparationStatus{Status: "ready"})}, nil
+	}
+	var chatProgress []string
+	ctx := runtime.WithDockerBuildProgress(context.Background(), func(u domain.WorkspaceImageBuildProgress) {
+		chatProgress = append(chatProgress, u.Step)
+	})
+	_, err := e.remoteWorkspacePreparation(ctx, run, domain.RunnerWorkspaceOperationPrepare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepImageCount, prepCount := 0, 0
+	for _, op := range ops {
+		if op == domain.RunnerWorkspaceOperationPrepareImage {
+			prepImageCount++
+		}
+		if op == domain.RunnerWorkspaceOperationPrepare {
+			prepCount++
+		}
+	}
+	if prepCount != 1 || prepImageCount != 0 {
+		t.Fatalf("remote conversation prepare should send one Prepare RPC and no pre-PrepareImage RPC, got ops=%v", ops)
+	}
+	joined := strings.Join(chatProgress, ",")
+	if !strings.Contains(joined, "本地构建镜像") || !strings.Contains(joined, "导入 Microsandbox 镜像") {
+		t.Fatalf("chat observer did not receive real build/import steps: %v", chatProgress)
+	}
+	stored, _ := store.RunState(run.ID)
+	hasBuildEv, hasImportEv := false, false
+	for _, ev := range stored.Events {
+		if ev.Type == "workspace.msb_build.started" {
+			hasBuildEv = true
+		}
+		if ev.Type == "workspace.msb_import.started" {
+			hasImportEv = true
+		}
+	}
+	if !hasBuildEv || !hasImportEv {
+		t.Fatalf("missing msb stage run events from Prepare progress: %+v", stored.Events)
+	}
+}
+
+// S3: pre-build-stage build errors (state dir is a regular file) must emit
+// workspace.msb_build.failed, never msb_import.failed.
+func TestLocalPreBuildFailureEmitsBuildFailedEventAC16(t *testing.T) {
+	fakeDir := filepath.Join(t.TempDir(), "msb-state-blocked")
+	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Find Manager root and create <root>/.locks/msb-images as a regular file.
+	e, store := newRecoveryEngine(t)
+	root := e.sandboxes.Root()
+	if err := os.MkdirAll(filepath.Join(root, ".locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".locks", "msb-images"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := msbFrozenSpec("FROM alpine\n")
+	run := domain.Run{
+		ID: "local-prebuild-fail", Kind: domain.RunKindWorkspace, Status: "waiting",
+		WorkflowSnapshot: domain.WorkflowDefinition{ID: domain.ConversationWorkspaceWorkflowID, SandboxSnapshot: spec},
+		ExecutionContext: domain.TelemetryContext{ProjectID: "p1"},
+	}
+	if err := store.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	err := e.prepareLocalMicrosandboxImage(context.Background(), run.ID, runtime.MicrosandboxRecipeFromSpec(spec))
+	if err == nil {
+		t.Fatal("expected build stage error")
+	}
+	stored, _ := store.RunState(run.ID)
+	foundBuildFailed := false
+	for _, ev := range stored.Events {
+		if ev.Type == "workspace.msb_import.failed" {
+			t.Fatalf("must not record msb_import.failed for pre-build failure: %+v", ev)
+		}
+		if ev.Type == "workspace.msb_build.failed" {
+			if ev.Message != err.Error() {
+				t.Fatalf("event message %q != returned error %q", ev.Message, err.Error())
+			}
+			foundBuildFailed = true
+		}
+	}
+	if !foundBuildFailed {
+		t.Fatalf("expected workspace.msb_build.failed event, got events=%v err=%v", stored.Events, err)
+	}
+}
+
+// S3 remote: structured stage from Runner error payload maps failure event key.
+func TestRemotePrepareImageErrorUsesPayloadStage(t *testing.T) {
+	e, store := newRecoveryEngine(t)
+	run := setupMSBRunnerRun(t, e, store, "remote-payload-stage", domain.RunnerVersionMicrosandboxImagePrep)
+	msg := (&runtime.MicrosandboxImageError{Stage: "build", SubStage: "instruction", Reason: "写入构建上下文失败"}).Error()
+	payload, _ := json.Marshal(map[string]string{"stage": "build"})
+	e.WorkspaceCheckpointTransport = func(ctx context.Context, r domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+		return domain.RunnerWorkspaceResponse{Status: 409, Code: domain.WorkspaceErrorImagePrepare, Error: msg, Payload: payload}, nil
+	}
+	err := e.ensureMicrosandboxImageBeforeEnvironment(context.Background(), run, "n1")
+	if err == nil || err.Error() != msg {
+		t.Fatalf("expected exact error, got %v", err)
+	}
+	stored, _ := store.RunState(run.ID)
+	for _, ev := range stored.Events {
+		if ev.Type == "workspace.msb_import.failed" {
+			t.Fatalf("stage=build error must not emit msb_import.failed")
+		}
+	}
+}

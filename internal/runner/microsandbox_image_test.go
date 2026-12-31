@@ -305,3 +305,30 @@ func TestMicrosandboxSandboxErrorResultAndCompleteExitCode(t *testing.T) {
 		t.Fatalf("dispatch-equivalent error text bad: %s", finalMsg)
 	}
 }
+
+func TestDaemonMSBImagePreparerLazyAndRecipeGuards(t *testing.T) {
+	d := &Daemon{cfg: Config{DefaultWorkspaceRoot: t.TempDir()}}
+	p1 := d.msbImagePreparer()
+	if p1 == nil || d.msbImagePreparer() != p1 {
+		t.Fatal("msbImagePreparer must lazily return singleton")
+	}
+	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), nil, nil); err == nil {
+		t.Fatal("nil spec must be rejected")
+	}
+	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{Driver: "docker"}}, nil); err == nil {
+		t.Fatal("non-microsandbox spec must be rejected")
+	}
+	called := false
+	d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
+		called = true
+		return runtime.ImagePrepareResult{}, nil
+	}
+	emptyRecipe := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{Driver: domain.SandboxDriverMicrosandbox}}
+	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), emptyRecipe, nil); err == nil || called {
+		t.Fatal("missing Dockerfile content must be rejected before preparer call")
+	}
+	legacy := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM legacy\n"}}}
+	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), legacy, nil); err != nil || !called {
+		t.Fatalf("legacy Profile.Dockerfile must be accepted: %v called=%v", err, called)
+	}
+}

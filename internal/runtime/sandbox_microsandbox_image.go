@@ -145,6 +145,7 @@ type msbImageIndexRecord struct {
 type msbListener struct {
 	prefix string
 	report func(domain.WorkspaceImageBuildProgress)
+	active bool // guarded by entry.emitMu
 }
 
 type msbInflight struct {
@@ -157,7 +158,7 @@ type msbInflight struct {
 	waiters      int
 	cancelled    bool
 	finished     bool
-	listeners    map[uint64]msbListener
+	listeners    map[uint64]*msbListener
 	nextListener uint64
 	lastStepID   string
 	lastStep     string
@@ -260,32 +261,40 @@ func (p *MicrosandboxImagePreparer) Prepare(ctx context.Context, req ImagePrepar
 		entry = &msbInflight{
 			spec: spec, dockerfile: frozen,
 			ctx: sharedCtx, cancel: cancel, done: make(chan struct{}),
-			listeners: map[uint64]msbListener{},
+			listeners: map[uint64]*msbListener{},
 		}
 		p.inflight[spec.RecipeHash] = entry
 		startWorker = true
 	}
-	lid := entry.nextListener
+	p.mu.Unlock()
+
+	// Serialize registration + initial stage delivery under entry.emitMu so a
+	// concurrent broadcast cannot interleave with this listener's first event.
+	lid := uint64(0)
+	var listener *msbListener
+	entry.emitMu.Lock()
+	p.mu.Lock()
+	lid = entry.nextListener
 	entry.nextListener++
 	entry.waiters++
-	listenerID := uint64(0)
-	_ = listenerID
-	var immediate *domain.WorkspaceImageBuildProgress
-	var myListener msbListener
-	if report != nil {
-		prefix := newMicrosandboxRandomHex()[:10] + fmt.Sprintf("-%d", lid)
-		myListener = msbListener{prefix: prefix, report: report}
-		entry.listeners[lid] = myListener
-		if entry.lastStep != "" {
-			upd := domain.WorkspaceImageBuildProgress{ID: prefix + "-" + entry.lastStepID, Step: entry.lastStep, Tool: msbImageProgressTool}
-			immediate = &upd
-		}
+	var initialStep, initialStepID string
+	if entry.lastStep != "" {
+		initialStep, initialStepID = entry.lastStep, entry.lastStepID
 	}
 	p.mu.Unlock()
 
-	if immediate != nil {
-		myListener.report(*immediate)
+	if report != nil {
+		prefix := newMicrosandboxRandomHex()[:10] + fmt.Sprintf("-%d", lid)
+		listener = &msbListener{prefix: prefix, report: report, active: true}
+		p.mu.Lock()
+		entry.listeners[lid] = listener
+		p.mu.Unlock()
+		if initialStep != "" {
+			listener.report(domain.WorkspaceImageBuildProgress{ID: prefix + "-" + initialStepID, Step: initialStep, Tool: MSBProgressTool})
+		}
 	}
+	entry.emitMu.Unlock()
+
 	if startWorker {
 		go p.runShared(entry)
 	}
@@ -320,7 +329,7 @@ func (p *MicrosandboxImagePreparer) Prepare(ctx context.Context, req ImagePrepar
 
 func (p *MicrosandboxImagePreparer) leaveEntry(entry *msbInflight, lid uint64, canceled bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	l := entry.listeners[lid]
 	delete(entry.listeners, lid)
 	if entry.waiters > 0 {
 		entry.waiters--
@@ -332,6 +341,16 @@ func (p *MicrosandboxImagePreparer) leaveEntry(entry *msbInflight, lid uint64, c
 		}
 		entry.cancel()
 	}
+	p.mu.Unlock()
+
+	// Serialize with broadcast's callback loop (which holds emitMu) and clear
+	// active under emitMu: broadcasts that already snapshotted l skip it once it
+	// runs after us, and broadcasts currently running finish before us.
+	entry.emitMu.Lock()
+	if l != nil {
+		l.active = false
+	}
+	entry.emitMu.Unlock()
 }
 
 func (p *MicrosandboxImagePreparer) broadcast(entry *msbInflight, upd domain.WorkspaceImageBuildProgress) {
@@ -340,7 +359,7 @@ func (p *MicrosandboxImagePreparer) broadcast(entry *msbInflight, upd domain.Wor
 		entry.lastStepID = upd.ID
 		entry.lastStep = upd.Step
 	}
-	listeners := make([]msbListener, 0, len(entry.listeners))
+	listeners := make([]*msbListener, 0, len(entry.listeners))
 	for _, l := range entry.listeners {
 		listeners = append(listeners, l)
 	}
@@ -351,12 +370,12 @@ func (p *MicrosandboxImagePreparer) broadcast(entry *msbInflight, upd domain.Wor
 	entry.emitMu.Lock()
 	defer entry.emitMu.Unlock()
 	for _, l := range listeners {
-		if l.report == nil {
+		if l == nil || l.report == nil || !l.active {
 			continue
 		}
 		out := upd
 		out.ID = l.prefix + "-" + upd.ID
-		out.Tool = msbImageProgressTool
+		out.Tool = MSBProgressTool
 		l.report(out)
 	}
 }
@@ -366,8 +385,8 @@ func emitMSBReuseProgress(report func(domain.WorkspaceImageBuildProgress)) {
 		return
 	}
 	id := "msb-reuse-" + newMicrosandboxRandomHex()[:12]
-	report(domain.WorkspaceImageBuildProgress{ID: id, Step: "复用 Microsandbox 镜像", Tool: msbImageProgressTool})
-	report(domain.WorkspaceImageBuildProgress{ID: id, Done: true, Tool: msbImageProgressTool})
+	report(domain.WorkspaceImageBuildProgress{ID: id, Step: MSBStepReuse, Tool: MSBProgressTool})
+	report(domain.WorkspaceImageBuildProgress{ID: id, Done: true, Tool: MSBProgressTool})
 }
 
 func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
@@ -377,6 +396,7 @@ func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
 	flockPath := filepath.Join(p.stateDir, entry.spec.RecipeHash+".lock")
 	var flockFile *os.File
 	var workDir string
+	converterCleaned := false
 	tmpRef := newMicrosandboxTmpRef()
 
 	var res ImagePrepareResult
@@ -404,16 +424,20 @@ func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
 	}
 	defer func() {
 		// 1. Clean temporary resources using a fresh bounded context (never entry.ctx).
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
-		if cerr := removeMSBIntermediateTag(cleanupCtx, p.cmd(), tmpRef); cerr != nil {
-			p.logger()("microsandbox image: cleanup intermediate tag warning: %s", redactMicrosandboxOutput(cerr.Error()))
-		}
-		if workDir != "" {
-			if cerr := removeMSBBuildDir(p.stateDir, workDir); cerr != nil {
-				p.logger()("microsandbox image: cleanup temp build dir warning: %s", redactMicrosandboxOutput(cerr.Error()))
+		// Converter already performed its own cleanup pass when reached, so only
+		// run backstop here when failure/cancel happened before converter completed.
+		if !converterCleaned {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
+			if cerr := removeMSBIntermediateTag(cleanupCtx, p.cmd(), tmpRef); cerr != nil {
+				p.logger()("microsandbox image: cleanup intermediate tag warning: %s", redactMicrosandboxOutput(cerr.Error()))
 			}
+			if workDir != "" {
+				if cerr := removeMSBBuildDir(p.stateDir, workDir); cerr != nil {
+					p.logger()("microsandbox image: cleanup temp build dir warning: %s", redactMicrosandboxOutput(cerr.Error()))
+				}
+			}
+			cancelCleanup()
 		}
-		cancelCleanup()
 
 		// 2. Publish result/cancel after cleanup, delete map entry before waking waiters.
 		p.mu.Lock()
@@ -435,10 +459,10 @@ func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
 	if runErr != nil {
 		return
 	}
-	res, runErr = p.buildAndConvertUnderLock(entry, tmpRef, &workDir)
+	res, runErr = p.buildAndConvertUnderLock(entry, tmpRef, &workDir, &converterCleaned)
 }
 
-func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight, tmpRef string, workDirOut *string) (ImagePrepareResult, error) {
+func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight, tmpRef string, workDirOut *string, converterCleaned *bool) (ImagePrepareResult, error) {
 	if entry.ctx.Err() != nil {
 		return ImagePrepareResult{}, context.Canceled
 	}
@@ -447,6 +471,10 @@ func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight,
 		emitMSBReuseProgress(func(u domain.WorkspaceImageBuildProgress) { p.broadcast(entry, u) })
 		return ImagePrepareResult{Driver: domain.SandboxDriverMicrosandbox, ImageRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform, Reused: true}, nil
 	}
+
+	// Build stage starts after cache miss under lock, before context materialization.
+	buildProgressID := "msb-b-" + newMicrosandboxRandomHex()[:12]
+	p.broadcast(entry, domain.WorkspaceImageBuildProgress{ID: buildProgressID, Step: MSBStepBuild, Tool: MSBProgressTool})
 
 	// Isolated temporary build directory and context with frozen recipe only.
 	workDir := filepath.Join(p.stateDir, "build-"+newMicrosandboxRandomHex())
@@ -481,12 +509,11 @@ func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight,
 	watch.Redact = redactMicrosandboxOutput
 	watch.OnLine = nil
 
-	buildProgressID := "msb-b-" + newMicrosandboxRandomHex()[:12]
-	buildTail, buildErr := buildDockerImageWithContext(entry.ctx, BuildRecipeOptions{
+	buildTail, buildErr := buildDockerImageWithContext(entry.ctx, buildRecipeOptions{
 		ContextDir: contextDir, Image: tmpRef, Platform: entry.spec.TargetPlatform,
-		Watch: watch, Env: microsandboxCommandEnv(true), Runner: p.runner,
-		ProgressID: buildProgressID, Tool: msbImageProgressTool,
-		Step: "本地构建镜像", FixedStep: true,
+		Watch: watch, Env: microsandboxCommandEnv(true), runner: p.runner,
+		ProgressID: buildProgressID, Tool: MSBProgressTool,
+		Step: MSBStepBuild, FixedStep: true,
 		Report: func(u domain.WorkspaceImageBuildProgress) { p.broadcast(entry, u) },
 		OnStep: onStep,
 	})
@@ -497,20 +524,20 @@ func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight,
 		sub, _ := subStage.Load().(string)
 		return ImagePrepareResult{}, newMSBError(msbImageStageBuild, sub, buildErr, nonEmptyStr(buildTail, buildErr.Error()), entry.dockerfile)
 	}
-	return p.convertAndIndex(entry, tmpRef, workDir)
+	return p.convertAndIndex(entry, tmpRef, workDir, converterCleaned)
 }
 
-func (p *MicrosandboxImagePreparer) convertAndIndex(entry *msbInflight, tmpRef, workDir string) (ImagePrepareResult, error) {
+func (p *MicrosandboxImagePreparer) convertAndIndex(entry *msbInflight, tmpRef, workDir string, converterCleaned *bool) (ImagePrepareResult, error) {
 	// Best-effort ImageID for managed index diagnostics.
 	var imageID string
 	if out, _, err := p.cmd().Output(entry.ctx, "docker", []string{"image", "inspect", "--format", "{{.Id}}", tmpRef}, microsandboxCommandEnv(false)); err == nil {
 		imageID = strings.TrimSpace(out)
 	}
 	built := BuiltDockerImage{TmpRef: tmpRef, ImageID: imageID, WorkDir: workDir, TargetPlatform: entry.spec.TargetPlatform}
-	converter := &MicrosandboxImageConverter{
-		StateRoot: p.stateDir, Runner: p.runner,
+	var converter ImageConverter = &MicrosandboxImageConverter{
+		StateRoot: p.stateDir, runner: p.runner,
 		TargetRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform,
-		Logf: p.logger(), Recipe: entry.dockerfile,
+		Logf: p.logger(), Recipe: entry.dockerfile, cleanupDone: converterCleaned,
 	}
 	convertCtx := WithDockerBuildProgress(entry.ctx, func(u domain.WorkspaceImageBuildProgress) {
 		p.broadcast(entry, u)

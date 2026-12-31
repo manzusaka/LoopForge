@@ -1537,15 +1537,15 @@ func effectiveIsolatedDockerfile(dockerfile domain.DockerfileDefinition) domain.
 	return dockerfile
 }
 
-// BuildRecipeOptions configures a single docker build from a prepared context.
+// buildRecipeOptions configures a single docker build from a prepared context.
 // Public fields only describe recipe/build facts; credentials are never added.
-type BuildRecipeOptions struct {
+type buildRecipeOptions struct {
 	ContextDir string
 	Image      string
 	Platform   string // optional; Docker legacy leaves empty
 	Watch      procwatch.Options
 	Env        []string // explicit command env; nil uses microsandboxCommandEnv(true)
-	Runner     imageCommandRunner
+	runner     imageCommandRunner
 	ProgressID string
 	Tool       string
 	Step       string // initial/fixed step label; when empty follows dockerBuildStep
@@ -1585,7 +1585,7 @@ func writeMicrosandboxBuildContext(contextDir string, dockerfile domain.Dockerfi
 // buildDockerImageWithContext is the stateless common docker build kernel
 // extracted from the build section of ensureDockerImage. Callers choose
 // context, tag, platform, progress labels and command runner.
-func buildDockerImageWithContext(ctx context.Context, opts BuildRecipeOptions) (string, error) {
+func buildDockerImageWithContext(ctx context.Context, opts buildRecipeOptions) (string, error) {
 	args := []string{"build"}
 	if strings.TrimSpace(opts.Platform) != "" {
 		args = append(args, "--platform", opts.Platform)
@@ -1639,8 +1639,8 @@ func buildDockerImageWithContext(ctx context.Context, opts BuildRecipeOptions) (
 	ctx = procwatch.WithObserver(ctx, nil)
 	var tail string
 	var err error
-	if opts.Runner != nil {
-		tail, err = opts.Runner.Run(ctx, "docker", args, env, watch)
+	if opts.runner != nil {
+		tail, err = opts.runner.Run(ctx, "docker", args, env, watch)
 	} else {
 		tail, err = procwatch.Run(ctx, func(c context.Context) *exec.Cmd {
 			cmd := exec.CommandContext(c, "docker", args...)

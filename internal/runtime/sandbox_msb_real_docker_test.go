@@ -42,9 +42,13 @@ func TestRealDockerBuildAndMSBLoadCleanupProbe(t *testing.T) {
 	res, err := p.Prepare(ctx, ImagePrepareRequest{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: df})
 	elapsed := time.Since(start)
 	t.Logf("real probe result: ref=%q reused=%v err=%v elapsed=%s", res.ImageRef, res.Reused, err, elapsed)
+	steps := []string{}
 	for _, u := range progress {
-		t.Logf("progress: id=%s step=%q tool=%q done=%v failed=%v", u.ID, u.Step, u.Tool, u.Done, u.Failed)
+		if u.Step != "" {
+			steps = append(steps, u.Step)
+		}
 	}
+	t.Logf("real stage steps: %v", steps)
 
 	afterTags := realDockerTagsWithPrefix(t, "agentflow-msb-tmp-")
 	if len(afterTags) != len(beforeTags) {

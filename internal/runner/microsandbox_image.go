@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,11 +16,7 @@ func (d *Daemon) msbImagePreparer() *runtime.MicrosandboxImagePreparer {
 	d.msbImageMu.Lock()
 	defer d.msbImageMu.Unlock()
 	if d.msbImagePrep == nil {
-		root := strings.TrimSpace(d.cfg.DefaultWorkspaceRoot)
-		if root == "" {
-			root = d.cfg.DefaultWorkspaceRoot
-		}
-		d.msbImagePrep = runtime.NewMicrosandboxImagePreparer(root)
+		d.msbImagePrep = runtime.NewMicrosandboxImagePreparer(d.cfg.DefaultWorkspaceRoot)
 	}
 	return d.msbImagePrep
 }
@@ -51,7 +48,12 @@ func (d *Daemon) handlePrepareImageWorkspace(ctx context.Context, request domain
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: context.Canceled.Error(), Code: domain.WorkspaceErrorCheckoutCanceled}
 		}
-		return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: err.Error(), Code: domain.WorkspaceErrorImagePrepare}
+		resp := domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: err.Error(), Code: domain.WorkspaceErrorImagePrepare}
+		var imgErr *runtime.MicrosandboxImageError
+		if errors.As(err, &imgErr) {
+			resp.Payload, _ = json.Marshal(map[string]string{"stage": imgErr.Stage})
+		}
+		return resp
 	}
 	return runnerWorkspacePayload(res)
 }

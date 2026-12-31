@@ -256,7 +256,12 @@ func (e *Engine) remoteWorkspacePreparation(ctx context.Context, run domain.Run,
 	if err != nil {
 		return runtime.WorkspacePreparationStatus{}, err
 	}
-	response, err := e.requestWorkspaceCheckpoint(ctx, run, request)
+	var response domain.RunnerWorkspaceResponse
+	if operation == domain.RunnerWorkspaceOperationPrepare {
+		response, err = e.requestWorkspacePrepareRPC(ctx, run, request)
+	} else {
+		response, err = e.requestWorkspaceCheckpoint(ctx, run, request)
+	}
 	if err != nil {
 		return runtime.WorkspacePreparationStatus{}, err
 	}
@@ -342,9 +347,6 @@ func (e *Engine) EnsureWorkspaceReady(ctx context.Context, id string) (runtime.W
 		return runtime.WorkspacePreparationStatus{}, fmt.Errorf("运行不存在")
 	}
 	if e.defaultExecutionRunner(run) != "" || e.foreignWorkspaceBind(run) {
-		if err := e.ensureMicrosandboxImageBeforeEnvironment(ctx, run, ""); err != nil {
-			return runtime.WorkspacePreparationStatus{Status: "failed", Error: err.Error(), Steps: []runtime.WorkspacePreparationStep{}}, err
-		}
 		return e.remoteWorkspacePreparation(ctx, run, domain.RunnerWorkspaceOperationPrepare)
 	}
 	env, err := e.acquireConversationEnvironment(ctx, run)

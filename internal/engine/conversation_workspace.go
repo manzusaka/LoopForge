@@ -206,9 +206,6 @@ var runnerMaterializeBusyWait = 30 * time.Second
 // never ran a command has no directory there yet. Refreshing is disabled: this
 // creates missing checkouts and never replaces one that may already be in use.
 func (e *Engine) materializeRunnerConversationWorkspace(ctx context.Context, run domain.Run) error {
-	if err := e.ensureMicrosandboxImageBeforeEnvironment(ctx, run, ""); err != nil {
-		return err
-	}
 	request, err := e.preparedWorkspaceRequest(run, domain.RunnerWorkspaceRequest{RunID: run.ID, Operation: domain.RunnerWorkspaceOperationPrepare})
 	if err != nil {
 		return err
@@ -216,7 +213,7 @@ func (e *Engine) materializeRunnerConversationWorkspace(ctx context.Context, run
 	request.RefreshCleanRepositories = false
 	deadline := time.Now().Add(runnerMaterializeBusyWait)
 	for {
-		response, err := e.requestWorkspaceCheckpoint(ctx, run, request)
+		response, err := e.requestWorkspacePrepareRPC(ctx, run, request)
 		if err != nil {
 			return err
 		}

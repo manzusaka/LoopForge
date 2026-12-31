@@ -474,7 +474,7 @@ func TestMicrosandboxConverterSuccessCleansAndIndependentlyResolves(t *testing.T
 		progress = append(progress, p)
 	})
 	c := &MicrosandboxImageConverter{
-		StateRoot: stateRoot, Runner: fake,
+		StateRoot: stateRoot, runner: fake,
 		TargetRef: "agentflow-msb-img-11111111111111111111111111111111:latest", TargetPlatform: "linux/amd64",
 	}
 	res, err := c.Convert(ctx, built)
@@ -545,7 +545,7 @@ func TestMicrosandboxConverterArchMismatchSkipsLoadAndCleansTag(t *testing.T) {
 	fake.dockerTags[tmp] = "sha256:x86"
 	fake.dockerPlatforms["sha256:x86"] = "linux/amd64"
 	c := &MicrosandboxImageConverter{
-		StateRoot: filepath.Dir(workDir), Runner: fake,
+		StateRoot: filepath.Dir(workDir), runner: fake,
 		TargetRef: "agentflow-msb-img-22222222222222222222222222222222:latest", TargetPlatform: "linux/arm64",
 	}
 	res, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/arm64"})
@@ -589,7 +589,7 @@ func TestMicrosandboxConverterLoadFailureCleansPartialTargetAndIntermediate(t *t
 		}
 		return "", false, nil
 	}
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), Runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
+	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
 	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/amd64"})
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageImport {
@@ -622,7 +622,7 @@ func TestMicrosandboxConverterCleanupErrorNotReportedAsSuccess(t *testing.T) {
 	fake.dockerTags[tmp] = "sha256:1"
 	fake.dockerPlatforms["sha256:1"] = "linux/amd64"
 	target := "agentflow-msb-img-44444444444444444444444444444444:latest"
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), Runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
+	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
 	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/amd64"})
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageCleanup {
@@ -719,7 +719,7 @@ func TestMicrosandboxConverterLoadArchMismatchTextNormalized(t *testing.T) {
 		}
 		return "", false, nil
 	}
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), Runner: fake, TargetRef: "agentflow-msb-img-66666666666666666666666666666666:latest", TargetPlatform: "linux/arm64"}
+	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: "agentflow-msb-img-66666666666666666666666666666666:latest", TargetPlatform: "linux/arm64"}
 	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/arm64"})
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageArch || !strings.Contains(err.Error(), "amd64") {
