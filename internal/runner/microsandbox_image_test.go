@@ -320,3 +320,36 @@ func TestDaemonMSBImagePreparerLazyAndRecipeGuards(t *testing.T) {
 		t.Fatalf("lazy default preparer must reuse cached target and store bound method: %+v fnNil=%v err=%v", res, d2.prepareMicrosandboxImageFn == nil, err)
 	}
 }
+
+func TestPrepareWorkspaceImageFailureCarriesStageCodeAndCancelCode(t *testing.T) {
+	d := &Daemon{cfg: Config{DefaultWorkspaceRoot: t.TempDir()}}
+	spec := &domain.RunnerSandboxSpec{
+		Profile:    domain.SandboxProfile{Driver: domain.SandboxDriverMicrosandbox},
+		Dockerfile: &domain.DockerfileDefinition{Content: "FROM alpine\n"},
+	}
+	wf := &domain.WorkflowDefinition{ID: "wf-msb"}
+	d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
+		return runtime.ImagePrepareResult{}, &runtime.MicrosandboxImageError{Stage: "build", SubStage: "base_pull", Reason: "pull denied", ExitCode: 7, HasExitCode: true}
+	}
+	resp := d.prepareRunnerWorkspace(context.Background(), filepath.Join(t.TempDir(), "ws"), domain.RunnerWorkspaceRequest{
+		RunID: "r-msb-1", Operation: domain.RunnerWorkspaceOperationPrepare,
+		WorkspaceLayout: domain.RunnerWorkspaceLayoutShared, Sandbox: spec, Workflow: wf,
+	})
+	if resp.Code != domain.WorkspaceErrorImagePrepare || resp.Status != http.StatusConflict {
+		t.Fatalf("Prepare image failure must carry image-prepare code and 409: %+v", resp)
+	}
+	var meta map[string]string
+	if json.Unmarshal(resp.Payload, &meta) != nil || meta["stage"] != "build" {
+		t.Fatalf("Prepare image failure payload must carry stage=build: %s", resp.Payload)
+	}
+	d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
+		return runtime.ImagePrepareResult{}, context.Canceled
+	}
+	respCancel := d.prepareRunnerWorkspace(context.Background(), filepath.Join(t.TempDir(), "ws2"), domain.RunnerWorkspaceRequest{
+		RunID: "r-msb-2", Operation: domain.RunnerWorkspaceOperationPrepare,
+		WorkspaceLayout: domain.RunnerWorkspaceLayoutShared, Sandbox: spec, Workflow: wf,
+	})
+	if respCancel.Code != domain.WorkspaceErrorCheckoutCanceled || respCancel.Status != http.StatusConflict {
+		t.Fatalf("Prepare image cancel must carry checkout-canceled code and 409: %+v", respCancel)
+	}
+}

@@ -163,3 +163,56 @@ func TestRemotePrepareImageErrorUsesPayloadStage(t *testing.T) {
 		}
 	}
 }
+
+// Spec finding (round 3 review): when Prepare RPC fails at image preparation
+// (structured Code + payload stage) before progress is observed (e.g. lock
+// failure or HTTP forwarding hop dropping progress), failure run event must
+// still be emitted with exact stage. Plain git/checkout failures must not emit.
+func TestRequestWorkspacePrepareRPCImageFailureWithoutProgressEmitsStageEvent(t *testing.T) {
+	e, store := newRecoveryEngine(t)
+	run := setupMSBRunnerRun(t, e, store, "prepare-noprog-msb", domain.RunnerVersionMicrosandboxImagePrep)
+	msg := "本地构建镜像失败（基础镜像拉取）：锁文件目录不可写"
+	payload, _ := json.Marshal(map[string]string{"stage": "build"})
+	e.WorkspaceCheckpointTransport = func(ctx context.Context, r domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+		return domain.RunnerWorkspaceResponse{Status: 409, Code: domain.WorkspaceErrorImagePrepare, Error: msg, Payload: payload}, nil
+	}
+	req, err := e.preparedWorkspaceRequest(run, domain.RunnerWorkspaceRequest{RunID: run.ID, Operation: domain.RunnerWorkspaceOperationPrepare})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.requestWorkspacePrepareRPC(context.Background(), run, req)
+	if err != nil {
+		t.Fatalf("transport returned error envelope without Go error, got %v", err)
+	}
+	stored, _ := store.RunState(run.ID)
+	buildFailed, importFailed := 0, 0
+	for _, ev := range stored.Events {
+		if ev.Type == "workspace.msb_build.failed" {
+			buildFailed++
+			if ev.Message != msg {
+				t.Fatalf("event message %q != %q", ev.Message, msg)
+			}
+		}
+		if ev.Type == "workspace.msb_import.failed" {
+			importFailed++
+		}
+	}
+	if buildFailed != 1 || importFailed != 0 {
+		t.Fatalf("expected exactly 1 msb_build.failed and 0 msb_import.failed, got build=%d import=%d", buildFailed, importFailed)
+	}
+
+	// Non-image Prepare failure (no image-prepare Code, no progress) must not emit msb failure events.
+	e.WorkspaceCheckpointTransport = func(ctx context.Context, r domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+		return domain.RunnerWorkspaceResponse{Status: 400, Error: "prepare workspace repositories: git checkout failed"}, nil
+	}
+	_, err = e.requestWorkspacePrepareRPC(context.Background(), run, req)
+	if err != nil {
+		t.Fatalf("unexpected transport err: %v", err)
+	}
+	stored2, _ := store.RunState(run.ID)
+	for _, ev := range stored2.Events[len(stored.Events):] {
+		if ev.Type == "workspace.msb_build.failed" || ev.Type == "workspace.msb_import.failed" {
+			t.Fatalf("non-image Prepare failure must not emit image failed events: %+v", ev)
+		}
+	}
+}

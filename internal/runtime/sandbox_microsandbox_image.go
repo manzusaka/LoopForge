@@ -510,17 +510,9 @@ func (p *MicrosandboxImagePreparer) buildMSBIntermediate(entry *msbInflight, tmp
 		}
 	}
 
-	watch := dockerBuildWatch(entry.dockerfile)
-	watch.Stage = "msb_build"
-	watch.Label = "本地构建镜像"
-	watch.Redact = redactMicrosandboxOutput
-	watch.OnLine = nil
-
 	buildTail, buildErr := buildDockerImageWithContext(entry.ctx, buildRecipeOptions{
 		contextDir: contextDir, image: tmpRef, platform: entry.spec.TargetPlatform,
-		watch: watch, env: microsandboxCommandEnv(true), runner: p.runner,
-		progressID: buildProgressID, tool: MSBProgressTool,
-		step: MSBStepBuild, fixedStep: true,
+		runner: p.runner, progressID: buildProgressID, recipe: entry.dockerfile,
 		report: func(u domain.WorkspaceImageBuildProgress) { p.broadcast(entry, u) },
 		onStep: onStep,
 	})

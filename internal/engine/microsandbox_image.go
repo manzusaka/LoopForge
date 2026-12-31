@@ -243,7 +243,8 @@ func (e *Engine) requestWorkspacePrepareRPC(ctx context.Context, run domain.Run,
 	if msg == "" && err != nil {
 		msg = err.Error()
 	}
-	if canceled || msg == "" || !st.sawAnyStage() {
+	confirmedImageFailure := response.Code == domain.WorkspaceErrorImagePrepare
+	if canceled || msg == "" || (!st.sawAnyStage() && !confirmedImageFailure) {
 		return response, err
 	}
 	// Use stage carried in structured error payload if present, else stage from progress.

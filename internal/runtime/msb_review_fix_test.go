@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,5 +193,42 @@ func TestMSBPreparerNeverFailsOrWritesSidecarIndex(t *testing.T) {
 		if strings.Contains(e.Name(), ".tmp-") {
 			t.Fatalf("leftover tmp index file written: %s", e.Name())
 		}
+	}
+}
+
+// Spec finding (round 3 review): docker image inspect failure (timeout/daemon
+// error) is an import/conversion step failure, NOT an architecture mismatch.
+func TestMSBConverterInspectFailureReportsImportStageAndReason(t *testing.T) {
+	fake := newFakeImageCommandRunner()
+	workDir := filepath.Join(t.TempDir(), "build-0123456789abcdef0123456789abcdef")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmp := "agentflow-msb-tmp-abababababababababababababababab:latest"
+	fake.dockerTags[tmp] = "sha256:abc"
+	exit7 := realExitError(t, 7)
+	fake.onOutput = func(f *fakeImageCommandRunner, name string, args []string) (string, string, bool, error) {
+		if name == "docker" && len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			return "", "cannot connect to docker daemon socket", true, exit7
+		}
+		return "", "", false, nil
+	}
+	c := &microsandboxImageConverter{
+		stateRoot: filepath.Dir(workDir), runner: fake,
+		targetRef: "agentflow-msb-img-12121212121212121212121212121212:latest", targetPlatform: "linux/amd64",
+	}
+	err := c.convert(context.Background(), tmp, workDir)
+	if err == nil {
+		t.Fatal("expected error when docker image inspect fails")
+	}
+	var imgErr *MicrosandboxImageError
+	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageImport {
+		t.Fatalf("inspect failure must be import/conversion stage, got %v", err)
+	}
+	if strings.Contains(err.Error(), "架构不兼容") || !strings.Contains(err.Error(), "cannot connect to docker daemon socket") || strings.Count(err.Error(), "(exit ") != 1 || !strings.Contains(err.Error(), "(exit 7)") {
+		t.Fatalf("inspect failure message must carry real reason and single exit code without arch-mismatch label: %s", err.Error())
+	}
+	if _, ok := fake.dockerTags[tmp]; ok {
+		t.Fatal("tmp tag must still be cleaned on inspect failure")
 	}
 }

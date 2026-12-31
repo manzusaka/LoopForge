@@ -1537,21 +1537,17 @@ func effectiveIsolatedDockerfile(dockerfile domain.DockerfileDefinition) domain.
 	return dockerfile
 }
 
-// buildRecipeOptions configures a single docker build from a prepared context.
-// Only recipe/build facts; credentials are never added.
+// buildRecipeOptions configures a single frozen-recipe docker build from a
+// prepared context. Only recipe/build facts; credentials are never added.
 type buildRecipeOptions struct {
 	contextDir string
 	image      string
-	platform   string // optional; empty leaves default platform
-	watch      procwatch.Options
-	env        []string // explicit command env; nil uses microsandboxCommandEnv(true)
+	platform   string // target platform (always non-empty on Microsandbox path)
 	runner     imageCommandRunner
 	progressID string
-	tool       string
-	step       string // initial/fixed step label; when empty follows dockerBuildStep
-	fixedStep  bool
+	recipe     domain.DockerfileDefinition
 	report     func(domain.WorkspaceImageBuildProgress)
-	onStep     func(lineStep string) // receives dockerBuildStep(line) results
+	onStep     func(lineStep string) // receives dockerBuildStep(line) results for sub-stage tracking
 }
 
 // writeMicrosandboxBuildContext writes only the frozen Dockerfile and validated
@@ -1582,9 +1578,9 @@ func writeMicrosandboxBuildContext(contextDir string, dockerfile domain.Dockerfi
 	return nil
 }
 
-// buildDockerImageWithContext is the stateless common docker build kernel
-// extracted from the build section of ensureDockerImage. Callers choose
-// context, tag, platform, progress labels and command runner.
+// buildDockerImageWithContext runs the Microsandbox frozen-recipe docker build
+// with a fixed「本地构建镜像」stage label, sub-stage tracking via onStep and
+// redacted tail output, returning procwatch tail and error (AC-15, NFR-002).
 func buildDockerImageWithContext(ctx context.Context, opts buildRecipeOptions) (string, error) {
 	args := []string{"build"}
 	if strings.TrimSpace(opts.platform) != "" {
@@ -1592,46 +1588,19 @@ func buildDockerImageWithContext(ctx context.Context, opts buildRecipeOptions) (
 	}
 	args = append(args, "-t", opts.image, opts.contextDir)
 
-	env := opts.env
-	if env == nil {
-		env = microsandboxCommandEnv(true)
-	}
-	watch := opts.watch
-	if watch.Redact == nil {
-		watch.Redact = redactMicrosandboxOutput
-	}
+	env := microsandboxCommandEnv(true)
+	watch := dockerBuildWatch(opts.recipe)
+	watch.Stage = "msb_build"
+	watch.Label = "本地构建镜像"
+	watch.Redact = redactMicrosandboxOutput
 	report := opts.report
-	if report == nil {
-		report = DockerBuildProgressObserver(ctx)
-	}
 	buildID := opts.progressID
-	if buildID == "" {
-		buildID = newMicrosandboxRandomHex()
-	}
-	step := opts.step
-	if step == "" {
-		step = "启动构建"
-	}
 	if report != nil {
-		report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: step, Tool: opts.tool})
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: MSBStepBuild, Tool: MSBProgressTool})
 	}
-	previousOnLine := watch.OnLine
 	watch.OnLine = func(line string) {
-		if previousOnLine != nil {
-			previousOnLine(line)
-		}
-		next := dockerBuildStep(line)
-		if next == "" {
-			return
-		}
-		if opts.onStep != nil {
+		if next := dockerBuildStep(line); next != "" && opts.onStep != nil {
 			opts.onStep(next)
-		}
-		if report != nil && !opts.fixedStep {
-			if next != step {
-				step = next
-				report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: step, Tool: opts.tool})
-			}
 		}
 	}
 	// Never let procwatch emit raw line tails through a caller observer into
@@ -1649,7 +1618,7 @@ func buildDockerImageWithContext(ctx context.Context, opts buildRecipeOptions) (
 		}, watch)
 	}
 	if report != nil {
-		report(domain.WorkspaceImageBuildProgress{ID: buildID, Done: true, Failed: err != nil, Tool: opts.tool})
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Done: true, Failed: err != nil, Tool: MSBProgressTool})
 	}
 	return tail, err
 }

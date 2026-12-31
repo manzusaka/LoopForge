@@ -397,10 +397,7 @@ func (c *microsandboxImageConverter) convert(ctx context.Context, tmpRef, workDi
 	}
 	if archErr != nil {
 		reason := redactMicrosandboxOutput(nonEmptyStr(archErrOut, archErr.Error()))
-		e := newMSBError(msbImageStageArch, "", archErr, reason, c.recipe)
-		e.ActualArch = ""
-		e.TargetArch = c.targetPlatform
-		return e
+		return newMSBError(msbImageStageImport, "", archErr, reason, c.recipe)
 	}
 	actualPlatform := normalizeMSBPlatformLabel(strings.TrimSpace(archOut))
 	if actualPlatform == "" {
