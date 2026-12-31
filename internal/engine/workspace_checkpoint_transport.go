@@ -36,6 +36,8 @@ func workspaceOperationLabel(operation string) string {
 		return "回收工作区"
 	case domain.RunnerWorkspaceOperationPrepare:
 		return "重建工作区环境"
+	case domain.RunnerWorkspaceOperationPrepareImage:
+		return "准备 Microsandbox 镜像"
 	case domain.RunnerWorkspaceOperationPreparationStatus:
 		return "检查工作区环境"
 	case domain.RunnerWorkspaceOperationPreparationRecord:
@@ -158,7 +160,7 @@ func (e *Engine) HandleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 	transfer := domain.IsWorkspaceCheckpointTransferOperation(request.Operation)
 	probe := request.Operation == domain.RunnerWorkspaceOperationCheckpointStatus ||
 		request.Operation == domain.RunnerWorkspaceOperationCheckouts && e.defaultExecutionRunner(run) != ""
-	if !probe && !transfer && request.Operation != domain.RunnerWorkspaceOperationPreparationRecord && request.Operation != domain.RunnerWorkspaceOperationPrepare && request.Operation != domain.RunnerWorkspaceOperationPreparationStatus && request.Operation != domain.RunnerWorkspaceOperationTerminal && request.Operation != domain.RunnerWorkspaceOperationCheckpoint && request.Operation != domain.RunnerWorkspaceOperationRestore && request.Operation != domain.RunnerWorkspaceOperationReclaim && request.Operation != domain.RunnerWorkspaceOperationArtifacts {
+	if !probe && !transfer && request.Operation != domain.RunnerWorkspaceOperationPreparationRecord && request.Operation != domain.RunnerWorkspaceOperationPrepare && request.Operation != domain.RunnerWorkspaceOperationPrepareImage && request.Operation != domain.RunnerWorkspaceOperationPreparationStatus && request.Operation != domain.RunnerWorkspaceOperationTerminal && request.Operation != domain.RunnerWorkspaceOperationCheckpoint && request.Operation != domain.RunnerWorkspaceOperationRestore && request.Operation != domain.RunnerWorkspaceOperationReclaim && request.Operation != domain.RunnerWorkspaceOperationArtifacts {
 		http.Error(w, "unsupported operation", 400)
 		return
 	}
@@ -167,7 +169,7 @@ func (e *Engine) HandleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	artifactsAllowed := request.Operation == domain.RunnerWorkspaceOperationArtifacts && (run.IsWorkspace() || run.Status != "running" && run.Status != "queued" && !run.HasActiveNode())
-	interactive := request.Operation == domain.RunnerWorkspaceOperationPreparationRecord || request.Operation == domain.RunnerWorkspaceOperationPrepare || request.Operation == domain.RunnerWorkspaceOperationPreparationStatus || request.Operation == domain.RunnerWorkspaceOperationTerminal
+	interactive := request.Operation == domain.RunnerWorkspaceOperationPreparationRecord || request.Operation == domain.RunnerWorkspaceOperationPrepare || request.Operation == domain.RunnerWorkspaceOperationPrepareImage || request.Operation == domain.RunnerWorkspaceOperationPreparationStatus || request.Operation == domain.RunnerWorkspaceOperationTerminal
 	transferAux := transfer && request.Operation != domain.RunnerWorkspaceOperationCheckpointExport && request.Operation != domain.RunnerWorkspaceOperationCheckpointCommit
 	restoreDuringExecution := e.ownsExecutionRestoreLease(run, request)
 	idleForCheckpoint := e.conversationWorkspaceIdle(run) &&
@@ -218,6 +220,26 @@ func (e *Engine) HandleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 			if err != nil {
 				result.Error = err.Error()
 				result.Status = 409
+			}
+		case domain.RunnerWorkspaceOperationPrepareImage:
+			var prepRes runtime.ImagePrepareResult
+			if request.Sandbox == nil {
+				result.Error = "frozen sandbox spec is required for prepare_image"
+				result.Status = http.StatusBadRequest
+				break
+			}
+			recipe := runtime.MicrosandboxRecipeFromSpec(request.Sandbox)
+			prepRes, prepErr := e.sandboxes.PrepareMicrosandboxImage(r.Context(), recipe)
+			if prepErr != nil {
+				result.Error = prepErr.Error()
+				result.Status = http.StatusConflict
+				if errors.Is(prepErr, context.Canceled) {
+					result.Code = domain.WorkspaceErrorCheckoutCanceled
+				} else {
+					result.Code = domain.WorkspaceErrorImagePrepare
+				}
+			} else {
+				result.Payload, _ = json.Marshal(prepRes)
 			}
 		case domain.RunnerWorkspaceOperationPrepare:
 			state, err := e.EnsureWorkspaceReady(r.Context(), run.ID)

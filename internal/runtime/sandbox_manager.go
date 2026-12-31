@@ -16,6 +16,9 @@ type Manager struct {
 	root       string
 	slots      chan struct{}
 	imageCache dockerImageCache
+
+	msbImagesMu sync.Mutex
+	msbImages   *MicrosandboxImagePreparer
 }
 
 func NewManager(root string) *Manager { return NewManagerWithLimit(root, 8) }
@@ -546,4 +549,20 @@ func createDriverSandbox(ctx context.Context, kind, id, workspace string, profil
 	default:
 		return nil, fmt.Errorf("unsupported %s driver %q", kind, profile.Driver)
 	}
+}
+
+// PrepareMicrosandboxImage prepares or reuses a verified local Microsandbox
+// target image for the frozen Dockerfile on this machine. It never acquires the
+// sandbox execution semaphore and never creates a sandbox/VM.
+func (m *Manager) PrepareMicrosandboxImage(ctx context.Context, dockerfile domain.DockerfileDefinition) (ImagePrepareResult, error) {
+	if m == nil || strings.TrimSpace(m.root) == "" {
+		return ImagePrepareResult{}, fmt.Errorf("sandbox manager root is required for image preparation")
+	}
+	m.msbImagesMu.Lock()
+	if m.msbImages == nil {
+		m.msbImages = NewMicrosandboxImagePreparer(m.root)
+	}
+	p := m.msbImages
+	m.msbImagesMu.Unlock()
+	return p.Prepare(ctx, ImagePrepareRequest{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: dockerfile})
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1339,6 +1340,23 @@ func dockerBuildArgs(image, contextDir string) []string {
 	return []string{"build", "-t", image, contextDir}
 }
 
+// writeDockerfileContextFile writes one validated relative context entry below
+// rootDir through an os.Root handle, refusing path escapes and symlinks.
+func writeDockerfileContextFile(rootDir, name string, data []byte, mode os.FileMode) error {
+	if err := domain.ValidateRelativeFilePath(name); err != nil {
+		return fmt.Errorf("dockerfile file: %w", err)
+	}
+	target := filepath.Join(rootDir, filepath.FromSlash(filepath.Clean(name)))
+	rel, relErr := filepath.Rel(rootDir, target)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("invalid dockerfile file path %q", name)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return writeManagedFile(rootDir, target, data, mode)
+}
+
 func prepareDockerfileBuildContext(workspace string, dockerfile domain.DockerfileDefinition) (string, error) {
 	if strings.TrimSpace(dockerfile.Content) == "" {
 		return "", fmt.Errorf("dockerfile content is empty")
@@ -1361,15 +1379,7 @@ func prepareDockerfileBuildContext(workspace string, dockerfile domain.Dockerfil
 		if filepath.Base(name) == "Dockerfile" && filepath.Dir(filepath.FromSlash(name)) == "." {
 			continue
 		}
-		target := filepath.Join(root, filepath.FromSlash(filepath.Clean(name)))
-		rel, relErr := filepath.Rel(root, target)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return "", fmt.Errorf("invalid dockerfile file path %q", name)
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return "", err
-		}
-		if err := writeManagedFile(workspace, target, []byte(data), 0o644); err != nil {
+		if err := writeDockerfileContextFile(root, name, []byte(data), 0o644); err != nil {
 			return "", err
 		}
 	}
@@ -1525,4 +1535,121 @@ func effectiveIsolatedDockerfile(dockerfile domain.DockerfileDefinition) domain.
 		dockerfile.Content = strings.Replace(dockerfile.Content, legacyIsolatedDockerfileBase, isolatedDockerfileBase, 1)
 	}
 	return dockerfile
+}
+
+// BuildRecipeOptions configures a single docker build from a prepared context.
+// Public fields only describe recipe/build facts; credentials are never added.
+type BuildRecipeOptions struct {
+	ContextDir string
+	Image      string
+	Platform   string // optional; Docker legacy leaves empty
+	Watch      procwatch.Options
+	Env        []string // explicit command env; nil uses microsandboxCommandEnv(true)
+	Runner     imageCommandRunner
+	ProgressID string
+	Tool       string
+	Step       string // initial/fixed step label; when empty follows dockerBuildStep
+	FixedStep  bool
+	Report     func(domain.WorkspaceImageBuildProgress)
+	OnStep     func(lineStep string) // receives dockerBuildStep(line) results
+}
+
+// writeMicrosandboxBuildContext writes only the frozen Dockerfile and validated
+// relative context files into contextDir (AC-02, NFR-002).
+func writeMicrosandboxBuildContext(contextDir string, dockerfile domain.DockerfileDefinition) error {
+	if strings.TrimSpace(dockerfile.Content) == "" {
+		return fmt.Errorf("dockerfile content is empty")
+	}
+	if err := domain.ValidateSandboxBuildContext(dockerfile.Files); err != nil {
+		return fmt.Errorf("dockerfile context: %w", err)
+	}
+	if err := os.MkdirAll(contextDir, 0o700); err != nil {
+		return err
+	}
+	if err := writeManagedFile(contextDir, filepath.Join(contextDir, "Dockerfile"), []byte(dockerfile.Content), 0o600); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(dockerfile.Files))
+	for name := range dockerfile.Files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := writeDockerfileContextFile(contextDir, name, []byte(dockerfile.Files[name]), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// buildDockerImageWithContext is the stateless common docker build kernel
+// extracted from the build section of ensureDockerImage. Callers choose
+// context, tag, platform, progress labels and command runner.
+func buildDockerImageWithContext(ctx context.Context, opts BuildRecipeOptions) (string, error) {
+	args := []string{"build"}
+	if strings.TrimSpace(opts.Platform) != "" {
+		args = append(args, "--platform", opts.Platform)
+	}
+	args = append(args, "-t", opts.Image, opts.ContextDir)
+
+	env := opts.Env
+	if env == nil {
+		env = microsandboxCommandEnv(true)
+	}
+	watch := opts.Watch
+	if watch.Redact == nil {
+		watch.Redact = redactMicrosandboxOutput
+	}
+	report := opts.Report
+	if report == nil {
+		report = DockerBuildProgressObserver(ctx)
+	}
+	buildID := opts.ProgressID
+	if buildID == "" {
+		buildID = newMicrosandboxRandomHex()
+	}
+	step := opts.Step
+	if step == "" {
+		step = "启动构建"
+	}
+	if report != nil {
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: step, Tool: opts.Tool})
+	}
+	previousOnLine := watch.OnLine
+	watch.OnLine = func(line string) {
+		if previousOnLine != nil {
+			previousOnLine(line)
+		}
+		next := dockerBuildStep(line)
+		if next == "" {
+			return
+		}
+		if opts.OnStep != nil {
+			opts.OnStep(next)
+		}
+		if report != nil && !opts.FixedStep {
+			if next != step {
+				step = next
+				report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: step, Tool: opts.Tool})
+			}
+		}
+	}
+	// Never let procwatch emit raw line tails through a caller observer into
+	// run events (NFR-002); only explicit progress callbacks above are emitted.
+	ctx = procwatch.WithObserver(ctx, nil)
+	var tail string
+	var err error
+	if opts.Runner != nil {
+		tail, err = opts.Runner.Run(ctx, "docker", args, env, watch)
+	} else {
+		tail, err = procwatch.Run(ctx, func(c context.Context) *exec.Cmd {
+			cmd := exec.CommandContext(c, "docker", args...)
+			cmd.Env = append([]string(nil), env...)
+			return cmd
+		}, watch)
+	}
+	if report != nil {
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Done: true, Failed: err != nil, Tool: opts.Tool})
+	}
+	return tail, err
 }

@@ -178,6 +178,7 @@ func (h *assistantHandlers) conversationExecutor(s *AgentToolSession, root strin
 			}
 			preparingWorkspace = false
 		}
+		ctx = withAssistantDockerBuildProgress(ctx, s)
 		call := func(callCtx context.Context, req runtime.ConversationProcessRequest) (runtime.ConversationProcessResult, error) {
 			preDispatchError := func(err error) (runtime.ConversationProcessResult, error) {
 				if req.Operation == "start" {

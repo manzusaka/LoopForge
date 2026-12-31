@@ -72,10 +72,13 @@ type Daemon struct {
 	workspaceRequests    runtime.WorkspaceRequestSlots
 	workspaceRoots       *workspaceRoots
 
-	msbInitMu       sync.Mutex
-	msbProber       *microsandboxProber
-	msbOnlineSeq    atomic.Int64
-	heartbeatFailed atomic.Bool
+	msbInitMu                  sync.Mutex
+	msbProber                  *microsandboxProber
+	msbImageMu                 sync.Mutex
+	msbImagePrep               *runtime.MicrosandboxImagePreparer
+	prepareMicrosandboxImageFn func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error)
+	msbOnlineSeq               atomic.Int64
+	heartbeatFailed            atomic.Bool
 }
 
 type Config struct {
@@ -865,10 +868,7 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	completeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req := CompleteRequest{Status: result.status, Result: result.result, Error: result.errMsg, Artifacts: artifacts, Outputs: result.outputs}
-	if result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess {
-		exit := result.exitCode
-		req.ExitCode = &exit
-	}
+	applyCompleteExitCode(&req, result)
 	if err := d.reportTaskCompletion(completeCtx, task.ID, req); err != nil {
 		log.Printf("task %s complete report: %v", task.ID, err)
 		if !errors.Is(err, ErrTaskLeaseLost) && !errors.Is(err, ErrUnauthorized) {
@@ -1038,7 +1038,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 	}
 	sandbox, release, err := d.acquireExecutionTaskSandbox(ctx, task)
 	if err != nil {
-		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err)}
+		return sandboxAcquireErrorResult(ctx, err)
 	}
 	defer release()
 	if task.Invocation != nil {
@@ -1123,7 +1123,7 @@ func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) 
 	}
 	sandbox, release, err := d.acquireExecutionTaskSandbox(ctx, task)
 	if err != nil {
-		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("create runner sandbox: %v", err)}, nil
+		return sandboxAcquireErrorResult(ctx, err), nil
 	}
 	defer release()
 	checkoutCtx := taskRepositoryContext(ctx, task, sandbox, inv)
@@ -1843,7 +1843,7 @@ func (d *Daemon) defaultWorkspace(taskID string) string {
 }
 
 // runnerVersion is reported at registration; it matches the module build.
-var runnerVersion = domain.RunnerVersionMicrosandbox
+var runnerVersion = domain.RunnerVersionMicrosandboxImagePrep
 
 // Version returns the runner build version reported at registration.
 func Version() string { return runnerVersion }

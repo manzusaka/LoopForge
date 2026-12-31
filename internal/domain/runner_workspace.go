@@ -18,6 +18,7 @@ const (
 	RunnerWorkspaceOperationCheckpoint        = "checkpoint"
 	RunnerWorkspaceOperationRestore           = "restore"
 	RunnerWorkspaceOperationPrepare           = "prepare"
+	RunnerWorkspaceOperationPrepareImage      = "prepare_image" // Microsandbox local target image preparation only; never checks out or writes workspace files
 	RunnerWorkspaceOperationPreparationStatus = "preparation_status"
 	RunnerWorkspaceOperationPreparationRecord = "preparation_record"
 	RunnerWorkspaceOperationTerminal          = "terminal"
@@ -166,6 +167,8 @@ type WorkspaceImageBuildProgress struct {
 	Step   string `json:"step,omitempty"`
 	Done   bool   `json:"done,omitempty"`
 	Failed bool   `json:"failed,omitempty"`
+	// Tool selects the progress tool label. Empty preserves legacy Docker build progress.
+	Tool string `json:"tool,omitempty"`
 }
 
 type WorkspaceCheckpointTransfer struct {
@@ -204,7 +207,7 @@ func (r RunnerWorkspaceRequest) CancelWithCaller() bool {
 // follow the caller's lifetime, regardless of their request payload.
 func IsCancelableRunnerWorkspaceOperation(op string) bool {
 	return IsWorkspaceCheckpointTransferOperation(op) || op == RunnerWorkspaceOperationCheckpoint ||
-		op == RunnerWorkspaceOperationPrepare || op == RunnerWorkspaceOperationPreviewService ||
+		op == RunnerWorkspaceOperationPrepare || op == RunnerWorkspaceOperationPrepareImage || op == RunnerWorkspaceOperationPreviewService ||
 		op == RunnerWorkspaceOperationRootSettings
 }
 
@@ -244,6 +247,8 @@ const (
 	// by both runtime modes. Older runners may omit the code.
 	WorkspaceErrorConversationSetup   = "conversation_workspace_setup"
 	WorkspaceErrorConversationProcess = "conversation_process"
+	// WorkspaceErrorImagePrepare marks a local sandbox image preparation failure.
+	WorkspaceErrorImagePrepare = "workspace_image_prepare"
 )
 
 // WorkspaceRestoreStatus describes restoration separately from LOOP execution.

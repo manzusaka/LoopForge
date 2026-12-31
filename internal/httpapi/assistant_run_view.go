@@ -420,6 +420,8 @@ func assistantRunProblems(run domain.Run, owner string, limit int) []assistantRu
 var workspacePreparationStages = []struct{ key, name string }{
 	{"clone", "克隆仓库"},
 	{"image", "构建沙箱镜像"},
+	{"msb_build", "本地构建镜像"},
+	{"msb_import", "导入 Microsandbox 镜像"},
 	{"preparation", "工作区准备脚本"},
 }
 

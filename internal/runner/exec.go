@@ -353,6 +353,7 @@ func (b *eventBatcher) taskResult(rawFallback string) string {
 type execResult struct {
 	status        string
 	exitCode      int
+	omitExitCode  bool // suppress CompleteRequest.ExitCode when errMsg already carries the exact exit code
 	result        string
 	errMsg        string
 	dockerExit    string
@@ -703,4 +704,11 @@ func upsertProcessEnv(env []string, key, value string) []string {
 		out = append(out, prefix+value)
 	}
 	return out
+}
+
+func applyCompleteExitCode(req *CompleteRequest, result execResult) {
+	if (result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess) && !result.omitExitCode {
+		exit := result.exitCode
+		req.ExitCode = &exit
+	}
 }

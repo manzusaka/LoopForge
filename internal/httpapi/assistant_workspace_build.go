@@ -19,11 +19,15 @@ func withAssistantDockerBuildProgress(ctx context.Context, session *AgentToolSes
 			return
 		}
 		id := "docker-build-" + update.ID
+		tool := update.Tool
+		if tool == "" {
+			tool = assistantDockerBuildTool
+		}
 		at := time.Now().UTC()
 		if update.Done {
 			session.Notify("thought", assistantStreamEvent{Kind: "toolDone", ID: id, At: &at, Failed: update.Failed})
 			return
 		}
-		session.Notify("thought", assistantStreamEvent{Kind: "tool", Tool: assistantDockerBuildTool, ID: id, At: &at, Detail: update.Step})
+		session.Notify("thought", assistantStreamEvent{Kind: "tool", Tool: tool, ID: id, At: &at, Detail: update.Step})
 	})
 }

@@ -215,6 +215,16 @@ func (r Runner) SupportMicrosandbox() bool {
 	return MicrosandboxPlatformSupported(r.OS, r.Arch) && versionAtLeast(r.RunnerVersion, RunnerVersionMicrosandbox)
 }
 
+// RunnerVersionMicrosandboxImagePrep is the first Runner that supports the
+// prepare_image workspace operation and microsandbox target preparation.
+const RunnerVersionMicrosandboxImagePrep = "0.15.0"
+
+// SupportsMicrosandboxImagePrep gates only runtime image preparation on this
+// Runner, never FR-005 candidate selection or preflight eligibility.
+func (r Runner) SupportsMicrosandboxImagePrep() bool {
+	return MicrosandboxPlatformSupported(r.OS, r.Arch) && versionAtLeast(r.RunnerVersion, RunnerVersionMicrosandboxImagePrep)
+}
+
 const (
 	RunnerDockerExitConfirmed   = "confirmed"
 	RunnerDockerExitUnconfirmed = "unconfirmed"

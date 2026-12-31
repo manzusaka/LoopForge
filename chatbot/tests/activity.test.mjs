@@ -388,3 +388,19 @@ test("quick retries with matching timestamps keep generation identities separate
   assert.deepEqual(activityForReply(message, generation, [{ kind: "tool", id: "new-tool" }]), []);
   assert.equal(generationStored([{ ...message, generationId: generation.id }], generation), true);
 });
+
+test("Microsandbox image preparation reuses activity face and detail", () => {
+  const running = { kind: "tool", tool: "workspace_image_prepare", detail: "本地构建镜像", finishedAt: null };
+  const face = activityFace(running, false);
+  assert.equal(face.kind, "workflow");
+  assert.equal(face.busy, "正在准备沙箱镜像");
+  const doneFace = activityFace({ ...running, finishedAt: "2027-01-01T00:00:01Z" }, false);
+  assert.equal(doneFace.done || doneFace.busy, "已准备沙箱镜像");
+  assert.equal(activityTarget(running), "本地构建镜像");
+  assert.equal(activityTarget({ ...running, detail: "导入 Microsandbox 镜像" }), "导入 Microsandbox 镜像");
+  assert.equal(activityTarget({ ...running, detail: "复用 Microsandbox 镜像" }), "复用 Microsandbox 镜像");
+
+  // Docker build keeps its label and never shows Microsandbox import text.
+  const docker = activityFace({ kind: "tool", tool: "workspace_docker_build", detail: "准备基础镜像" }, false);
+  assert.equal(docker.busy, "正在构建 Docker 镜像");
+});
