@@ -12,13 +12,16 @@ import (
 	"agentflow/internal/runtime"
 )
 
-func (d *Daemon) msbImagePreparer() *runtime.MicrosandboxImagePreparer {
+// prepareMicrosandboxImage delegates to the lazily shared preparer singleton;
+// prepareMicrosandboxImageFn holds that single bound method once initialized.
+func (d *Daemon) prepareMicrosandboxImage(ctx context.Context, req runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
 	d.msbImageMu.Lock()
-	defer d.msbImageMu.Unlock()
-	if d.msbImagePrep == nil {
-		d.msbImagePrep = runtime.NewMicrosandboxImagePreparer(d.cfg.DefaultWorkspaceRoot)
+	if d.prepareMicrosandboxImageFn == nil {
+		d.prepareMicrosandboxImageFn = runtime.NewMicrosandboxImagePreparer(d.cfg.DefaultWorkspaceRoot).Prepare
 	}
-	return d.msbImagePrep
+	fn := d.prepareMicrosandboxImageFn
+	d.msbImageMu.Unlock()
+	return fn(ctx, req)
 }
 
 func (d *Daemon) prepareMicrosandboxImageForSpec(ctx context.Context, spec *domain.RunnerSandboxSpec, taskControl <-chan string) (runtime.ImagePrepareResult, error) {
@@ -30,10 +33,7 @@ func (d *Daemon) prepareMicrosandboxImageForSpec(ctx context.Context, spec *doma
 		return runtime.ImagePrepareResult{}, fmt.Errorf("Microsandbox 沙箱快照缺少 Dockerfile")
 	}
 	req := runtime.ImagePrepareRequest{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: recipe, TaskControl: taskControl}
-	if d.prepareMicrosandboxImageFn != nil {
-		return d.prepareMicrosandboxImageFn(ctx, req)
-	}
-	return d.msbImagePreparer().Prepare(ctx, req)
+	return d.prepareMicrosandboxImage(ctx, req)
 }
 
 // handlePrepareImageWorkspace runs pure target image preparation without

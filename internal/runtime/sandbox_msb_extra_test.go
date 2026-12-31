@@ -130,7 +130,7 @@ func TestMSBPreparerIndependentResolveFailureRebuildsNextTime(t *testing.T) {
 	}
 }
 
-func TestMSBIndexPermissionsFormatAndSuccessHoneypotSafety(t *testing.T) {
+func TestMSBPreparerSuccessWritesNoSidecarIndexAndNoHoneypotLeak(t *testing.T) {
 	fake := newFakeImageCommandRunner()
 	honey := "HONEYBUILDSUCCESSSECRETABCDEF999"
 	fake.onRun = func(ctx context.Context, f *fakeImageCommandRunner, name string, args []string, opts procwatch.Options) (string, bool, error) {
@@ -152,30 +152,20 @@ func TestMSBIndexPermissionsFormatAndSuccessHoneypotSafety(t *testing.T) {
 	if err != nil || res.ImageRef != spec.Ref {
 		t.Fatalf("expected build success: %+v %v", res, err)
 	}
-	idxPath := filepath.Join(p.stateDir, spec.RecipeHash+".json")
-	info, err := os.Stat(idxPath)
-	if err != nil {
-		t.Fatalf("index missing: %v", err)
+	// Managed identity is the agentflow-msb-img- tag prefix itself in the local msb
+	// runtime; no write-only JSON ledger or temporary rename files are persisted.
+	if !strings.HasPrefix(res.ImageRef, msbTargetTagPrefix) {
+		t.Fatalf("target ref must carry managed prefix %q: %s", msbTargetTagPrefix, res.ImageRef)
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("index perm = %o, want 600", info.Mode().Perm())
-	}
-	raw, _ := os.ReadFile(idxPath)
-	if strings.Contains(string(raw), honey) {
-		t.Fatal("index leaked recipe honeypot")
-	}
-	var rec msbImageIndexRecord
-	if err := json.Unmarshal(raw, &rec); err != nil || rec.ManagedBy != "loopforge-msb-image" || rec.Key != spec.RecipeHash || rec.Ref != spec.Ref || rec.Version != 1 {
-		t.Fatalf("index record fields bad: %+v %v", rec, err)
-	}
-	// No .tmp leftover files.
 	entries, _ := os.ReadDir(p.stateDir)
 	for _, e := range entries {
-		if strings.Contains(e.Name(), ".tmp-") {
-			t.Fatalf("unrenamed tmp index file left: %s", e.Name())
+		if strings.HasSuffix(e.Name(), ".json") || strings.Contains(e.Name(), ".tmp-") || strings.HasPrefix(e.Name(), "build-") {
+			t.Fatalf("unexpected sidecar or temp file left in stateDir: %s", e.Name())
 		}
 	}
-	// Also check temp workDir perm 0700 via stateDir (already removed), progress has no honey.
+	if _, ok := fake.msbImages[spec.Ref]; !ok {
+		t.Fatalf("verified target must be independently present in msb local runtime: %v", fake.msbImages)
+	}
 	for _, u := range progress {
 		b, _ := json.Marshal(u)
 		if strings.Contains(string(b), honey) {

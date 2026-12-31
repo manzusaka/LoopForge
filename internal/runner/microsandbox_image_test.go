@@ -149,101 +149,87 @@ func TestPrepareImageWorkspaceOperationErrorsAndConcurrentCancel(t *testing.T) {
 }
 
 func TestAcquireTaskSandboxMicrosandboxHookPoints(t *testing.T) {
-	origOpen := openRemoteSandboxForTask
-	defer func() { openRemoteSandboxForTask = origOpen }()
-
-	t.Run("docker and native never call preparer", func(t *testing.T) {
-		d := &Daemon{}
-		openCalls := 0
-		openRemoteSandboxForTask = func(ctx context.Context, id, ws string, p domain.SandboxProfile, r runtime.SandboxRequirements, res runtime.SandboxResources) (runtime.Sandbox, error) {
-			openCalls++
-			return &msbStubSandbox{id: id}, nil
-		}
+	t.Run("non-microsandbox drivers never call preparer", func(t *testing.T) {
+		d := &Daemon{cfg: Config{DisableRunSandboxReuse: true}}
 		prepCalls := 0
 		d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
 			prepCalls++
 			return runtime.ImagePrepareResult{}, nil
 		}
-		for _, drv := range []string{domain.SandboxDriverDocker, domain.SandboxDriverNative} {
-			task := msbTestRunnerTask("runs/r/ws")
+		for _, drv := range []string{domain.SandboxDriverDocker, domain.SandboxDriverNative, "local"} {
+			task := msbTestRunnerTask(filepath.Join(t.TempDir(), "ws"))
 			task.Sandbox.Profile.Driver = drv
 			task.ID = "t-" + drv
 			task.RunID = "run-" + drv
-			sb, rel, err := d.acquireTaskSandbox(context.Background(), task)
-			if err != nil {
-				t.Fatal(err)
+			_, rel, _ := d.acquireTaskSandbox(context.Background(), task)
+			if rel != nil {
+				rel()
 			}
-			rel()
-			_ = sb
 		}
-		if prepCalls != 0 || openCalls != 2 {
-			t.Fatalf("Docker/Native should skip msb preparer: prep=%d open=%d", prepCalls, openCalls)
+		if prepCalls != 0 {
+			t.Fatalf("non-microsandbox drivers should skip msb preparer: prep=%d", prepCalls)
 		}
 	})
 
 	t.Run("reused running sandbox skips preparer", func(t *testing.T) {
 		d := &Daemon{}
-		openCalls, prepCalls := 0, 0
-		openRemoteSandboxForTask = func(ctx context.Context, id, ws string, p domain.SandboxProfile, r runtime.SandboxRequirements, res runtime.SandboxResources) (runtime.Sandbox, error) {
-			openCalls++
-			return &msbStubSandbox{id: id}, nil
-		}
+		prepCalls := 0
 		d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
 			prepCalls++
 			return runtime.ImagePrepareResult{}, nil
 		}
-		task := msbTestRunnerTask("runs/shared/ws")
-		task.Workspace = "runs/shared/workspace"
-		// First acquisition creates sandbox and prepares once.
-		sb1, rel1, err := d.acquireTaskSandbox(context.Background(), task)
-		if err != nil {
-			t.Fatal(err)
+		task := msbTestRunnerTask("runs/run-msb-1/workspace")
+		requirements, resources := taskSandboxSpec(task)
+		key, _, shared := runSandboxKey(task, requirements, resources)
+		if !shared {
+			t.Fatal("expected shared run sandbox key")
 		}
-		rel1()
-		// Second acquisition reuses entry.sandbox -> no additional prep or open.
-		sb2, rel2, err := d.acquireTaskSandbox(context.Background(), task)
-		if err != nil || sb1 != sb2 {
-			t.Fatalf("expected same running sandbox reused: %v", err)
-		}
-		rel2()
-		if prepCalls != 1 || openCalls != 1 {
-			t.Fatalf("expected prep=1 open=1 for create+reuse, got prep=%d open=%d", prepCalls, openCalls)
-		}
-		d.closeAllRunSandboxes(context.Background())
-	})
-
-	t.Run("microsandbox new non-shared sandbox prepares before OpenRemoteSandbox and fails closed", func(t *testing.T) {
-		d := &Daemon{cfg: Config{DisableRunSandboxReuse: true, DefaultWorkspaceRoot: t.TempDir()}}
-		order := []string{}
-		openCalls := 0
-		openRemoteSandboxForTask = func(ctx context.Context, id, ws string, p domain.SandboxProfile, r runtime.SandboxRequirements, res runtime.SandboxResources) (runtime.Sandbox, error) {
-			openCalls++
-			order = append(order, "open")
-			return &msbStubSandbox{id: id}, nil
-		}
-		d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
-			order = append(order, "prepare")
-			return runtime.ImagePrepareResult{ImageRef: "agentflow-msb-img-1:latest"}, nil
-		}
-		task := msbTestRunnerTask("runs/r1/ws")
+		existing := &msbStubSandbox{id: "already-running"}
+		d.runSandboxes = map[string]*runSandbox{key: {runID: task.RunID, sandbox: existing}}
 		sb, rel, err := d.acquireTaskSandbox(context.Background(), task)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || sb != existing {
+			t.Fatalf("expected running sandbox reused without open, got %v %v", sb, err)
 		}
 		rel()
-		_ = sb
-		if len(order) != 2 || order[0] != "prepare" || order[1] != "open" {
-			t.Fatalf("prepare must run before OpenRemoteSandbox: %v", order)
+		if prepCalls != 0 {
+			t.Fatalf("reused running sandbox must not re-prepare image, prepCalls=%d", prepCalls)
+		}
+	})
+
+	t.Run("microsandbox new sandbox prepares before OpenRemoteSandbox and fails closed", func(t *testing.T) {
+		d := &Daemon{cfg: Config{DisableRunSandboxReuse: true, DefaultWorkspaceRoot: t.TempDir()}}
+		wsDir := filepath.Join(t.TempDir(), "must-not-exist-before-prepare")
+		d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
+			// OpenRemoteSandbox creates workspace via os.MkdirAll as its first I/O step;
+			// workspace must still be absent while preparer is running.
+			if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+				t.Errorf("OpenRemoteSandbox ran before image preparation: stat err=%v", err)
+			}
+			return runtime.ImagePrepareResult{ImageRef: "agentflow-msb-img-1:latest"}, nil
+		}
+		task := msbTestRunnerTask(wsDir)
+		_, _, err := d.acquireTaskSandbox(context.Background(), task)
+		// With FR-008 unimplemented, OpenRemoteSandbox is reached only after prepare
+		// succeeded and fails closed with unsupported microsandbox driver.
+		if err == nil || !strings.Contains(err.Error(), "microsandbox") {
+			t.Fatalf("expected post-prepare fail-closed from OpenRemoteSandbox, got %v", err)
+		}
+		if _, statErr := os.Stat(wsDir); statErr != nil {
+			t.Fatalf("OpenRemoteSandbox should have been reached after successful prepare: %v", statErr)
 		}
 
-		// Preparation failure -> OpenRemoteSandbox never called.
-		openCalls = 0
+		// Preparation failure -> OpenRemoteSandbox never called (workspace never created).
+		wsDir2 := filepath.Join(t.TempDir(), "never-opened")
 		d.prepareMicrosandboxImageFn = func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error) {
 			return runtime.ImagePrepareResult{}, &runtime.MicrosandboxImageError{Stage: "import", Reason: "boom", ExitCode: 3, HasExitCode: true}
 		}
-		_, _, err = d.acquireTaskSandbox(context.Background(), task)
-		if err == nil || openCalls != 0 {
-			t.Fatalf("expected failure and no OpenRemoteSandbox call, err=%v openCalls=%d", err, openCalls)
+		task2 := msbTestRunnerTask(wsDir2)
+		_, _, err = d.acquireTaskSandbox(context.Background(), task2)
+		if err == nil || !strings.Contains(err.Error(), "导入 Microsandbox 镜像失败") {
+			t.Fatalf("expected prepare failure, got %v", err)
+		}
+		if _, statErr := os.Stat(wsDir2); !os.IsNotExist(statErr) {
+			t.Fatalf("OpenRemoteSandbox must not run when image preparation fails: stat=%v", statErr)
 		}
 	})
 
@@ -284,20 +270,10 @@ func TestMicrosandboxSandboxErrorResultAndCompleteExitCode(t *testing.T) {
 	if imgRes.status != domain.RunnerTaskFailed || imgRes.errMsg != want || !imgRes.omitExitCode {
 		t.Fatalf("image error result wrong: %+v", imgRes)
 	}
-	req := CompleteRequest{}
-	applyCompleteExitCode(&req, imgRes)
-	if req.ExitCode != nil {
-		t.Fatal("Microsandbox image failure must keep CompleteRequest.ExitCode nil")
-	}
-	succ := CompleteRequest{}
-	applyCompleteExitCode(&succ, execResult{status: domain.RunnerTaskSuccess, exitCode: 0})
-	if succ.ExitCode == nil || *succ.ExitCode != 0 {
-		t.Fatal("Success must preserve ExitCode=0 behavior")
-	}
-	failOld := CompleteRequest{}
-	applyCompleteExitCode(&failOld, execResult{status: domain.RunnerTaskFailed, exitCode: 23})
-	if failOld.ExitCode == nil || *failOld.ExitCode != 23 {
-		t.Fatal("ordinary task failure must preserve ExitCode reporting")
+	// Ordinary non-image failure must still report its ExitCode (omitExitCode=false).
+	ordinaryFail := sandboxAcquireErrorResult(context.Background(), errors.New("exit 23"))
+	if ordinaryFail.omitExitCode || ordinaryFail.status != domain.RunnerTaskFailed {
+		t.Fatalf("ordinary sandbox failure must keep ExitCode reporting: %+v", ordinaryFail)
 	}
 	// Simulate runner_dispatch.go formatting with nil ExitCode: (exit N) appears once, no (exit 0).
 	finalMsg := imgRes.errMsg
@@ -308,10 +284,6 @@ func TestMicrosandboxSandboxErrorResultAndCompleteExitCode(t *testing.T) {
 
 func TestDaemonMSBImagePreparerLazyAndRecipeGuards(t *testing.T) {
 	d := &Daemon{cfg: Config{DefaultWorkspaceRoot: t.TempDir()}}
-	p1 := d.msbImagePreparer()
-	if p1 == nil || d.msbImagePreparer() != p1 {
-		t.Fatal("msbImagePreparer must lazily return singleton")
-	}
 	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), nil, nil); err == nil {
 		t.Fatal("nil spec must be rejected")
 	}
@@ -330,5 +302,21 @@ func TestDaemonMSBImagePreparerLazyAndRecipeGuards(t *testing.T) {
 	legacy := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM legacy\n"}}}
 	if _, err := d.prepareMicrosandboxImageForSpec(context.Background(), legacy, nil); err != nil || !called {
 		t.Fatalf("legacy Profile.Dockerfile must be accepted: %v called=%v", err, called)
+	}
+	// Fresh daemon without override: lazy init binds the shared real preparer once;
+	// verified via PATH msb stub reporting the target already present locally.
+	binDir := t.TempDir()
+	target := runtime.MicrosandboxTargetSpec(domain.DockerfileDefinition{Content: "FROM alpine\n"}, "linux/amd64")
+	msbScript := "#!/bin/sh\nif [ \"$2\" = \"list\" ]; then\n  echo '[\"" + target.Ref + "\"]'\n  exit 0\nfi\nif [ \"$2\" = \"inspect\" ]; then\n  echo '{\"os\":\"linux\",\"architecture\":\"amd64\"}'\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "msb"), []byte(msbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	d2 := &Daemon{cfg: Config{DefaultWorkspaceRoot: t.TempDir()}}
+	res, err := d2.prepareMicrosandboxImage(context.Background(), runtime.ImagePrepareRequest{
+		Driver: domain.SandboxDriverMicrosandbox, Dockerfile: domain.DockerfileDefinition{Content: "FROM alpine\n"},
+	})
+	if err != nil || !res.Reused || res.ImageRef != target.Ref || d2.prepareMicrosandboxImageFn == nil {
+		t.Fatalf("lazy default preparer must reuse cached target and store bound method: %+v fnNil=%v err=%v", res, d2.prepareMicrosandboxImageFn == nil, err)
 	}
 }

@@ -21,8 +21,6 @@ import (
 // run recreates it over the same workspace.
 const runSandboxIdleTTL = 30 * time.Minute
 
-var openRemoteSandboxForTask = runtime.OpenRemoteSandbox
-
 // runSandbox is a sandbox shared by every task of one run with the same
 // sandbox definition, like the persistent per-run container of the cloud
 // path. cleanup_run, the idle reaper or daemon shutdown closes it.
@@ -76,7 +74,7 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 				return nil, nil, err
 			}
 		}
-		sandbox, err := openRemoteSandboxForTask(ctx, task.ID, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
+		sandbox, err := runtime.OpenRemoteSandbox(ctx, task.ID, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -111,7 +109,7 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 				return nil, nil, err
 			}
 		}
-		sandbox, err := openRemoteSandboxForTask(ctx, id, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
+		sandbox, err := runtime.OpenRemoteSandbox(ctx, id, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
 		if err != nil {
 			release()
 			return nil, nil, err

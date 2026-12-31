@@ -196,10 +196,12 @@ func TestMSBPreparerReuseAcrossCallersAndInvalidation(t *testing.T) {
 		t.Fatalf("loop->conversation reuse failed: %+v %+v %v", r1, r2, err)
 	}
 
-	// AC-12: target removed from msb runtime while JSON index stays on disk.
-	idxPath := filepath.Join(p.stateDir, MicrosandboxTargetSpec(df, "linux/amd64").RecipeHash+".json")
-	if _, err := os.Stat(idxPath); err != nil {
-		t.Fatalf("expected managed JSON index after success: %v", err)
+	// AC-12: target removed from msb runtime after success (no sidecar JSON index is relied on).
+	entries, _ := os.ReadDir(p.stateDir)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			t.Fatalf("must not write write-only sidecar index: %s", e.Name())
+		}
 	}
 	delete(fake.msbImages, canonicalMSBRef(res1.ImageRef))
 	// Foreign non-managed image must never be removed.
@@ -351,7 +353,7 @@ func TestMSBPreparerConcurrentFirstPrepareSingleflight(t *testing.T) {
 		sawDoneOK := false
 		lastDone := false
 		for _, upd := range progressLists[i] {
-			if upd.Tool != msbImageProgressTool {
+			if upd.Tool != MSBProgressTool {
 				t.Fatalf("unexpected tool %q", upd.Tool)
 			}
 			if upd.Done {

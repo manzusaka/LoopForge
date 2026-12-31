@@ -705,10 +705,3 @@ func upsertProcessEnv(env []string, key, value string) []string {
 	}
 	return out
 }
-
-func applyCompleteExitCode(req *CompleteRequest, result execResult) {
-	if (result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess) && !result.omitExitCode {
-		exit := result.exitCode
-		req.ExitCode = &exit
-	}
-}

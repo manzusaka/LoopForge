@@ -22,11 +22,10 @@ import (
 )
 
 const (
-	msbImageProgressTool = MSBProgressTool
-	MSBProgressTool      = "workspace_image_prepare"
-	MSBStepBuild         = "本地构建镜像"
-	MSBStepImport        = "导入 Microsandbox 镜像"
-	MSBStepReuse         = "复用 Microsandbox 镜像"
+	MSBProgressTool = "workspace_image_prepare"
+	MSBStepBuild    = "本地构建镜像"
+	MSBStepImport   = "导入 Microsandbox 镜像"
+	MSBStepReuse    = "复用 Microsandbox 镜像"
 
 	msbImageStageBuild   = "build"
 	msbImageStageArch    = "arch"
@@ -35,8 +34,6 @@ const (
 
 	msbSubStageBasePull    = "base_pull"
 	msbSubStageInstruction = "instruction"
-
-	msbManagedByMarker = "loopforge-msb-image"
 )
 
 var (
@@ -61,24 +58,6 @@ type ImagePrepareResult struct {
 	ImageRef       string `json:"imageRef"`
 	TargetPlatform string `json:"targetPlatform,omitempty"`
 	Reused         bool   `json:"reused"`
-}
-
-type BuiltDockerImage struct {
-	TmpRef         string
-	ImageID        string
-	WorkDir        string
-	TargetPlatform string
-}
-
-type TargetImageResult struct {
-	ImageRef       string
-	TargetPlatform string
-	Reused         bool
-}
-
-// ImageConverter is the standard post-build branch conversion contract (Q11).
-type ImageConverter interface {
-	Convert(ctx context.Context, built BuiltDockerImage) (TargetImageResult, error)
 }
 
 // MicrosandboxImageError is the single structured error formatted identically
@@ -322,78 +301,52 @@ func (b *limitedCommandBuffer) Write(p []byte) (int, error) {
 	return orig, nil
 }
 
-// --- Driver branch converters (Q11) ---
-
-// DockerTargetConverter adapts the existing dockerImageCache.acquire so the
-// Docker branch returns its original image reference without Microsandbox
-// temporary tags, imports or extra conversion progress (AC-21).
-type DockerTargetConverter struct {
-	cache      dockerImageCache
-	workspace  string
-	dockerfile domain.DockerfileDefinition
-}
-
-func NewDockerTargetConverter(root, database, workspace string, dockerfile domain.DockerfileDefinition) *DockerTargetConverter {
-	return &DockerTargetConverter{cache: newDockerImageCache(root, database), workspace: workspace, dockerfile: dockerfile}
-}
-
-func (c *DockerTargetConverter) Convert(ctx context.Context, _ BuiltDockerImage) (TargetImageResult, error) {
-	image, release, err := c.cache.acquire(ctx, c.workspace, c.dockerfile)
-	if release != nil {
-		defer release()
-	}
-	if err != nil {
-		return TargetImageResult{}, err
-	}
-	return TargetImageResult{ImageRef: image}, nil
-}
+// --- Microsandbox driver branch conversion (Q11; Docker branch returns its
+// existing dockerImageCache.acquire reference directly and skips conversion) ---
 
 var (
 	errMSBTargetNotLocal = errors.New("目标镜像不在本机 Microsandbox 镜像库中")
 	msbBuildDirNameRe    = regexp.MustCompile(`^build-[0-9a-f]{32}$`)
 )
 
-func (c *MicrosandboxImageConverter) logger() func(string, ...any) {
-	if c.Logf != nil {
-		return c.Logf
+// microsandboxImageConverter converts a freshly built Docker intermediate image
+// into a verified local Microsandbox target image and immediately cleans the
+// intermediate tag, exported archive and temporary build directory.
+type microsandboxImageConverter struct {
+	stateRoot      string // <root>/.locks/msb-images
+	runner         imageCommandRunner
+	targetRef      string
+	targetPlatform string
+	logf           func(string, ...any)
+	recipe         domain.DockerfileDefinition // used only for honeypot redaction of error reasons
+}
+
+func (c *microsandboxImageConverter) logger() func(string, ...any) {
+	if c.logf != nil {
+		return c.logf
 	}
 	return log.Printf
 }
 
-// MicrosandboxImageConverter converts a freshly built Docker intermediate
-// image into a verified local Microsandbox target image and immediately cleans
-// the intermediate tag, exported archive and temporary build directory.
-type MicrosandboxImageConverter struct {
-	StateRoot      string // <root>/.locks/msb-images
-	runner         imageCommandRunner
-	TargetRef      string
-	TargetPlatform string
-	Logf           func(string, ...any)
-	Recipe         domain.DockerfileDefinition // used only for honeypot redaction of error reasons
-	cleanupDone    *bool                       // optional flag shared with caller worker to avoid double backstop cleanup
-}
-
-var _ ImageConverter = (*MicrosandboxImageConverter)(nil)
-var _ ImageConverter = (*DockerTargetConverter)(nil)
-
-func (c *MicrosandboxImageConverter) runnerOrDefault() imageCommandRunner {
+func (c *microsandboxImageConverter) runnerOrDefault() imageCommandRunner {
 	if c.runner != nil {
 		return c.runner
 	}
 	return realImageCommandRunner{}
 }
 
-func (c *MicrosandboxImageConverter) verifier() *msbLocalVerifier {
+func (c *microsandboxImageConverter) verifier() *msbLocalVerifier {
 	return &msbLocalVerifier{cmd: c.runnerOrDefault(), logf: c.logger()}
 }
 
-func (c *MicrosandboxImageConverter) Convert(ctx context.Context, built BuiltDockerImage) (res TargetImageResult, err error) {
-	if strings.TrimSpace(c.TargetRef) == "" || strings.TrimSpace(built.TmpRef) == "" {
-		return TargetImageResult{}, &MicrosandboxImageError{Stage: msbImageStageImport, Reason: "缺少目标或中间镜像引用"}
+func (c *microsandboxImageConverter) convert(ctx context.Context, tmpRef, workDir string) (err error) {
+	targetRef := strings.TrimSpace(c.targetRef)
+	tmpRef = strings.TrimSpace(tmpRef)
+	if targetRef == "" || tmpRef == "" {
+		return &MicrosandboxImageError{Stage: msbImageStageImport, Reason: "缺少目标或中间镜像引用"}
 	}
 	cmd := c.runnerOrDefault()
 	logf := c.logger()
-	targetRef := c.TargetRef
 	env := microsandboxCommandEnv(false)
 	verifier := c.verifier()
 
@@ -406,79 +359,66 @@ func (c *MicrosandboxImageConverter) Convert(ctx context.Context, built BuiltDoc
 	}
 
 	var (
-		loadStarted      bool
-		skipPartialMSB   bool
-		intermediatesRun bool
+		loadStarted              bool
+		cleanedIntermediates     bool
+		cleanupFailedAfterVerify bool
 	)
-	cleanIntermediates := func(cleanCtx context.Context) []string {
-		var errs []string
-		if rerr := removeMSBIntermediateTag(cleanCtx, cmd, built.TmpRef); rerr != nil {
-			errs = append(errs, redactMicrosandboxOutput(rerr.Error()))
-		}
-		if rerr := removeMSBBuildDir(c.StateRoot, built.WorkDir); rerr != nil {
-			errs = append(errs, redactMicrosandboxOutput(rerr.Error()))
-		}
-		return errs
-	}
 
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		if !intermediatesRun {
-			for _, msg := range cleanIntermediates(cleanupCtx) {
+		defer cancel()
+		if !cleanedIntermediates {
+			for _, msg := range cleanupMSBIntermediates(cleanupCtx, cmd, c.stateRoot, tmpRef, workDir) {
 				logf("microsandbox image: cleanup warning: %s", msg)
 			}
 		}
-		if loadStarted && targetAbsentBefore && !skipPartialMSB && err != nil {
+		if loadStarted && targetAbsentBefore && !cleanupFailedAfterVerify && err != nil {
 			_, stderr, merr := cmd.Output(cleanupCtx, "msb", []string{"image", "remove", targetRef}, microsandboxCommandEnv(false))
 			if merr != nil && !isNoSuchMSBImage(stderr) {
 				logf("microsandbox image: partial target removal warning: %s", redactMicrosandboxOutput(nonEmptyStr(stderr, merr.Error())))
 			}
 		}
-		cancel()
-		if c.cleanupDone != nil {
-			*c.cleanupDone = true
-		}
 		if report := DockerBuildProgressObserver(ctx); report != nil {
-			report(domain.WorkspaceImageBuildProgress{ID: built.TmpRef, Done: true, Failed: err != nil, Tool: MSBProgressTool})
+			report(domain.WorkspaceImageBuildProgress{ID: tmpRef, Done: true, Failed: err != nil, Tool: MSBProgressTool})
 		}
 	}()
 
 	report := DockerBuildProgressObserver(ctx)
 	if report != nil {
-		report(domain.WorkspaceImageBuildProgress{ID: built.TmpRef, Step: MSBStepImport, Tool: MSBProgressTool})
+		report(domain.WorkspaceImageBuildProgress{ID: tmpRef, Step: MSBStepImport, Tool: MSBProgressTool})
 	}
 
 	// 1. Arch compatibility check via Docker image inspect (bounded 5s inside parent ctx).
 	inspectCtx, inspectCancel := context.WithTimeout(ctx, 5*time.Second)
-	archOut, archErrOut, archErr := cmd.Output(inspectCtx, "docker", []string{"image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", built.TmpRef}, env)
+	archOut, archErrOut, archErr := cmd.Output(inspectCtx, "docker", []string{"image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", tmpRef}, env)
 	inspectCancel()
 	if ctx.Err() != nil {
-		return TargetImageResult{}, context.Canceled
+		return context.Canceled
 	}
 	if archErr != nil {
 		reason := redactMicrosandboxOutput(nonEmptyStr(archErrOut, archErr.Error()))
-		e := newMSBError(msbImageStageArch, "", archErr, reason, c.Recipe)
+		e := newMSBError(msbImageStageArch, "", archErr, reason, c.recipe)
 		e.ActualArch = ""
-		e.TargetArch = built.TargetPlatform
-		return TargetImageResult{}, e
+		e.TargetArch = c.targetPlatform
+		return e
 	}
 	actualPlatform := normalizeMSBPlatformLabel(strings.TrimSpace(archOut))
 	if actualPlatform == "" {
 		actualPlatform = "未知"
 	}
-	if !sameMSBPlatform(actualPlatform, built.TargetPlatform) {
-		return TargetImageResult{}, &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actualPlatform, TargetArch: built.TargetPlatform}
+	if !sameMSBPlatform(actualPlatform, c.targetPlatform) {
+		return &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actualPlatform, TargetArch: c.targetPlatform}
 	}
 
 	// 2. Export archive via docker save (progress stays in import stage).
-	tarPath := filepath.Join(built.WorkDir, "image.tar")
+	tarPath := filepath.Join(workDir, "image.tar")
 	saveWatch := procwatch.Options{Stage: "msb_import", Label: "导出镜像归档", Redact: redactMicrosandboxOutput}
-	saveTail, saveErr := cmd.Run(ctx, "docker", []string{"save", "-o", tarPath, built.TmpRef}, env, saveWatch)
+	saveTail, saveErr := cmd.Run(ctx, "docker", []string{"save", "-o", tarPath, tmpRef}, env, saveWatch)
 	if saveErr != nil {
 		if ctx.Err() != nil || errors.Is(saveErr, context.Canceled) {
-			return TargetImageResult{}, context.Canceled
+			return context.Canceled
 		}
-		return TargetImageResult{}, newMSBError(msbImageStageImport, "", saveErr, nonEmptyStr(saveTail, saveErr.Error()), c.Recipe)
+		return newMSBError(msbImageStageImport, "", saveErr, nonEmptyStr(saveTail, saveErr.Error()), c.recipe)
 	}
 
 	// 3. Import into local Microsandbox runtime.
@@ -487,55 +427,56 @@ func (c *MicrosandboxImageConverter) Convert(ctx context.Context, built BuiltDoc
 	loadTail, loadErr := cmd.Run(ctx, "msb", []string{"load", "-i", tarPath, "-t", targetRef}, env, loadWatch)
 	if loadErr != nil {
 		if ctx.Err() != nil || errors.Is(loadErr, context.Canceled) {
-			return TargetImageResult{}, context.Canceled
+			return context.Canceled
 		}
 		if isMSBArchMismatchText(loadTail) {
-			return TargetImageResult{}, &MicrosandboxImageError{
+			return &MicrosandboxImageError{
 				Stage: msbImageStageArch, ActualArch: guessMSBArchFromText(loadTail),
-				TargetArch: built.TargetPlatform, cause: loadErr,
+				TargetArch: c.targetPlatform, cause: loadErr,
 			}
 		}
-		return TargetImageResult{}, newMSBError(msbImageStageImport, "", loadErr, nonEmptyStr(loadTail, loadErr.Error()), c.Recipe)
+		return newMSBError(msbImageStageImport, "", loadErr, nonEmptyStr(loadTail, loadErr.Error()), c.recipe)
 	}
 
 	// 4. Initial local verification (list then inspect).
-	actual1, mismatch, verifyErr := verifier.verify(ctx, targetRef, built.TargetPlatform)
+	actual1, mismatch, verifyErr := verifier.verify(ctx, targetRef, c.targetPlatform)
 	if mismatch {
-		return TargetImageResult{}, &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actual1, TargetArch: built.TargetPlatform}
+		return &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actual1, TargetArch: c.targetPlatform}
 	} else if verifyErr != nil {
 		if ctx.Err() != nil {
-			return TargetImageResult{}, context.Canceled
+			return context.Canceled
 		}
-		return TargetImageResult{}, newMSBError(msbImageStageImport, "", verifyErr, redactMicrosandboxOutput(verifyErr.Error()), c.Recipe)
+		return newMSBError(msbImageStageImport, "", verifyErr, redactMicrosandboxOutput(verifyErr.Error()), c.recipe)
 	}
 
 	// 5. Immediately clean this attempt's intermediate tag, tar and build dir
 	// using a fresh bounded cleanup context, never the cancellable caller ctx.
 	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	normalCleanupErrs := cleanIntermediates(cleanCtx)
-	intermediatesRun = true
+	normalCleanupErrs := cleanupMSBIntermediates(cleanCtx, cmd, c.stateRoot, tmpRef, workDir)
 	cleanCancel()
+	cleanedIntermediates = true
 	if len(normalCleanupErrs) > 0 {
-		skipPartialMSB = true
-		return TargetImageResult{}, &MicrosandboxImageError{Stage: msbImageStageCleanup, Reason: strings.Join(normalCleanupErrs, "; ")}
+		// Step 4 already verified target is valid in msb; do not delete it on a
+		// Docker-side intermediate cleanup failure.
+		cleanupFailedAfterVerify = true
+		return &MicrosandboxImageError{Stage: msbImageStageCleanup, Reason: strings.Join(normalCleanupErrs, "; ")}
 	}
 
 	// 6. Independently resolve target reference after cleanup.
-	actual2, mismatch, verifyErr := verifier.verify(ctx, targetRef, built.TargetPlatform)
+	actual2, mismatch, verifyErr := verifier.verify(ctx, targetRef, c.targetPlatform)
 	if mismatch {
-		return TargetImageResult{}, &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actual2, TargetArch: built.TargetPlatform}
+		return &MicrosandboxImageError{Stage: msbImageStageArch, ActualArch: actual2, TargetArch: c.targetPlatform}
 	}
 	if verifyErr != nil {
 		if ctx.Err() != nil {
-			return TargetImageResult{}, context.Canceled
+			return context.Canceled
 		}
-		return TargetImageResult{}, newMSBError(msbImageStageImport, "", verifyErr, "清理中间产物后运行时无法独立解析目标引用："+redactMicrosandboxOutput(verifyErr.Error()), c.Recipe)
+		return newMSBError(msbImageStageImport, "", verifyErr, "清理中间产物后运行时无法独立解析目标引用："+redactMicrosandboxOutput(verifyErr.Error()), c.recipe)
 	}
 	if ctx.Err() != nil {
-		return TargetImageResult{}, context.Canceled
+		return context.Canceled
 	}
-
-	return TargetImageResult{ImageRef: targetRef, TargetPlatform: built.TargetPlatform, Reused: false}, nil
+	return nil
 }
 
 func isMSBArchMismatchText(tail string) bool {
@@ -597,9 +538,23 @@ func removeMSBIntermediateTag(ctx context.Context, cmd imageCommandRunner, tmpRe
 	return fmt.Errorf("docker image rm 失败：%w", err)
 }
 
+func cleanupMSBIntermediates(ctx context.Context, cmd imageCommandRunner, stateRoot, tmpRef, workDir string) []string {
+	var errs []string
+	if rerr := removeMSBIntermediateTag(ctx, cmd, tmpRef); rerr != nil {
+		errs = append(errs, redactMicrosandboxOutput(rerr.Error()))
+	}
+	if rerr := removeMSBBuildDir(stateRoot, workDir); rerr != nil {
+		errs = append(errs, redactMicrosandboxOutput(rerr.Error()))
+	}
+	return errs
+}
+
 func removeMSBBuildDir(stateRoot, workDir string) error {
-	if strings.TrimSpace(stateRoot) == "" || strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("临时目录路径为空")
+	if strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	if strings.TrimSpace(stateRoot) == "" {
+		return fmt.Errorf("临时目录根路径为空")
 	}
 	rel, err := filepath.Rel(stateRoot, workDir)
 	if err != nil || rel == "." || filepath.Dir(rel) != "." || strings.HasPrefix(rel, "..") || !msbBuildDirNameRe.MatchString(filepath.Base(workDir)) {

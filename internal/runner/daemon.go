@@ -75,7 +75,6 @@ type Daemon struct {
 	msbInitMu                  sync.Mutex
 	msbProber                  *microsandboxProber
 	msbImageMu                 sync.Mutex
-	msbImagePrep               *runtime.MicrosandboxImagePreparer
 	prepareMicrosandboxImageFn func(context.Context, runtime.ImagePrepareRequest) (runtime.ImagePrepareResult, error)
 	msbOnlineSeq               atomic.Int64
 	heartbeatFailed            atomic.Bool
@@ -868,7 +867,10 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	completeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req := CompleteRequest{Status: result.status, Result: result.result, Error: result.errMsg, Artifacts: artifacts, Outputs: result.outputs}
-	applyCompleteExitCode(&req, result)
+	if (result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess) && !result.omitExitCode {
+		exit := result.exitCode
+		req.ExitCode = &exit
+	}
 	if err := d.reportTaskCompletion(completeCtx, task.ID, req); err != nil {
 		log.Printf("task %s complete report: %v", task.ID, err)
 		if !errors.Is(err, ErrTaskLeaseLost) && !errors.Is(err, ErrUnauthorized) {

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -131,16 +130,6 @@ func MicrosandboxRecipeFromSpec(spec *domain.RunnerSandboxSpec) domain.Dockerfil
 }
 
 // --- Microsandbox target image preparer: local cache truth, singleflight, cleanup ---
-
-type msbImageIndexRecord struct {
-	Version     int    `json:"version"`
-	Key         string `json:"key"`
-	Ref         string `json:"ref"`
-	Platform    string `json:"platform"`
-	ImageDigest string `json:"imageDigest,omitempty"`
-	CreatedAt   string `json:"createdAt"`
-	ManagedBy   string `json:"managedBy"`
-}
 
 type msbListener struct {
 	prefix string
@@ -395,14 +384,8 @@ func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
 	// Cross-process exclusive flock on this target key, cancellable via shared ctx.
 	flockPath := filepath.Join(p.stateDir, entry.spec.RecipeHash+".lock")
 	var flockFile *os.File
-	var workDir string
-	converterCleaned := false
-	tmpRef := newMicrosandboxTmpRef()
-
-	var res ImagePrepareResult
 	var runErr error
 
-	// Acquire lock before registering cleanup defer so unlock runs LAST (after cleanup).
 	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
 		runErr = newMSBError(msbImageStageBuild, msbSubStageInstruction, err, "创建本机镜像状态目录失败", entry.dockerfile)
 	} else if f, ferr := os.OpenFile(flockPath, os.O_CREATE|os.O_RDWR, 0o600); ferr != nil {
@@ -420,49 +403,32 @@ func (p *MicrosandboxImagePreparer) runShared(entry *msbInflight) {
 		}
 	}
 	if flockFile != nil {
-		defer unlockFile(flockFile) // LIFO: runs AFTER cleanup defer below
+		defer unlockFile(flockFile) // runs after buildAndConvert and result publication
 	}
-	defer func() {
-		// 1. Clean temporary resources using a fresh bounded context (never entry.ctx).
-		// Converter already performed its own cleanup pass when reached, so only
-		// run backstop here when failure/cancel happened before converter completed.
-		if !converterCleaned {
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
-			if cerr := removeMSBIntermediateTag(cleanupCtx, p.cmd(), tmpRef); cerr != nil {
-				p.logger()("microsandbox image: cleanup intermediate tag warning: %s", redactMicrosandboxOutput(cerr.Error()))
-			}
-			if workDir != "" {
-				if cerr := removeMSBBuildDir(p.stateDir, workDir); cerr != nil {
-					p.logger()("microsandbox image: cleanup temp build dir warning: %s", redactMicrosandboxOutput(cerr.Error()))
-				}
-			}
-			cancelCleanup()
-		}
 
-		// 2. Publish result/cancel after cleanup, delete map entry before waking waiters.
-		p.mu.Lock()
-		entry.finished = true
-		if p.inflight[entry.spec.RecipeHash] == entry {
-			delete(p.inflight, entry.spec.RecipeHash)
-		}
-		if runErr != nil {
-			entry.err = runErr
-			entry.result = ImagePrepareResult{}
-		} else {
-			entry.result = res
-			entry.err = nil
-		}
-		close(entry.done)
-		p.mu.Unlock()
-	}()
+	var res ImagePrepareResult
+	if runErr == nil {
+		res, runErr = p.buildAndConvert(entry) // all intermediate cleanup defers run before returning
+	}
 
+	// Publish result/cancel after cleanup; delete map entry before waking waiters.
+	p.mu.Lock()
+	entry.finished = true
+	if p.inflight[entry.spec.RecipeHash] == entry {
+		delete(p.inflight, entry.spec.RecipeHash)
+	}
 	if runErr != nil {
-		return
+		entry.err = runErr
+		entry.result = ImagePrepareResult{}
+	} else {
+		entry.result = res
+		entry.err = nil
 	}
-	res, runErr = p.buildAndConvertUnderLock(entry, tmpRef, &workDir, &converterCleaned)
+	close(entry.done)
+	p.mu.Unlock()
 }
 
-func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight, tmpRef string, workDirOut *string, converterCleaned *bool) (ImagePrepareResult, error) {
+func (p *MicrosandboxImagePreparer) buildAndConvert(entry *msbInflight) (ImagePrepareResult, error) {
 	if entry.ctx.Err() != nil {
 		return ImagePrepareResult{}, context.Canceled
 	}
@@ -472,19 +438,60 @@ func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight,
 		return ImagePrepareResult{Driver: domain.SandboxDriverMicrosandbox, ImageRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform, Reused: true}, nil
 	}
 
-	// Build stage starts after cache miss under lock, before context materialization.
 	buildProgressID := "msb-b-" + newMicrosandboxRandomHex()[:12]
 	p.broadcast(entry, domain.WorkspaceImageBuildProgress{ID: buildProgressID, Step: MSBStepBuild, Tool: MSBProgressTool})
 
-	// Isolated temporary build directory and context with frozen recipe only.
-	workDir := filepath.Join(p.stateDir, "build-"+newMicrosandboxRandomHex())
-	*workDirOut = workDir
-	if err := os.Mkdir(workDir, 0o700); err != nil {
-		return ImagePrepareResult{}, newMSBError(msbImageStageBuild, msbSubStageInstruction, err, "创建临时构建目录失败", entry.dockerfile)
+	tmpRef := newMicrosandboxTmpRef()
+	workDir, buildErr := p.buildMSBIntermediate(entry, tmpRef, buildProgressID)
+	if buildErr != nil {
+		return ImagePrepareResult{}, buildErr
 	}
+
+	// Handed off: microsandboxImageConverter owns tmpRef/workDir cleanup and only
+	// reports success after cleaning intermediates and re-verifying the target.
+	converter := microsandboxImageConverter{
+		stateRoot: p.stateDir, runner: p.runner,
+		targetRef: entry.spec.Ref, targetPlatform: entry.spec.TargetPlatform,
+		logf: p.logger(), recipe: entry.dockerfile,
+	}
+	convertCtx := WithDockerBuildProgress(entry.ctx, func(u domain.WorkspaceImageBuildProgress) {
+		p.broadcast(entry, u)
+	})
+	if cerr := converter.convert(convertCtx, tmpRef, workDir); cerr != nil {
+		if entry.ctx.Err() != nil || errors.Is(cerr, context.Canceled) {
+			return ImagePrepareResult{}, context.Canceled
+		}
+		return ImagePrepareResult{}, cerr
+	}
+	if entry.ctx.Err() != nil {
+		return ImagePrepareResult{}, context.Canceled
+	}
+	return ImagePrepareResult{Driver: domain.SandboxDriverMicrosandbox, ImageRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform}, nil
+}
+
+// buildMSBIntermediate builds tmpRef in an isolated context directory. On build
+// failure/cancel its defer cleans intermediates before returning; on success
+// cleanup ownership transfers to microsandboxImageConverter.
+func (p *MicrosandboxImagePreparer) buildMSBIntermediate(entry *msbInflight, tmpRef, buildProgressID string) (string, error) {
+	workDir := filepath.Join(p.stateDir, "build-"+newMicrosandboxRandomHex())
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		return "", newMSBError(msbImageStageBuild, msbSubStageInstruction, err, "创建临时构建目录失败", entry.dockerfile)
+	}
+	builtOK := false
+	defer func() {
+		if builtOK {
+			return
+		}
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
+		for _, msg := range cleanupMSBIntermediates(cleanupCtx, p.cmd(), p.stateDir, tmpRef, workDir) {
+			p.logger()("microsandbox image: cleanup warning: %s", msg)
+		}
+		cancelCleanup()
+	}()
+
 	contextDir := filepath.Join(workDir, "context")
 	if err := writeMicrosandboxBuildContext(contextDir, entry.dockerfile); err != nil {
-		return ImagePrepareResult{}, newMSBError(msbImageStageBuild, msbSubStageInstruction, err, "写入构建上下文失败："+redactMicrosandboxOutput(err.Error()), entry.dockerfile)
+		return "", newMSBError(msbImageStageBuild, msbSubStageInstruction, err, "写入构建上下文失败："+redactMicrosandboxOutput(err.Error()), entry.dockerfile)
 	}
 
 	// Track build sub-stage (base image pull vs instruction) from whitelisted step headers.
@@ -510,83 +517,20 @@ func (p *MicrosandboxImagePreparer) buildAndConvertUnderLock(entry *msbInflight,
 	watch.OnLine = nil
 
 	buildTail, buildErr := buildDockerImageWithContext(entry.ctx, buildRecipeOptions{
-		ContextDir: contextDir, Image: tmpRef, Platform: entry.spec.TargetPlatform,
-		Watch: watch, Env: microsandboxCommandEnv(true), runner: p.runner,
-		ProgressID: buildProgressID, Tool: MSBProgressTool,
-		Step: MSBStepBuild, FixedStep: true,
-		Report: func(u domain.WorkspaceImageBuildProgress) { p.broadcast(entry, u) },
-		OnStep: onStep,
+		contextDir: contextDir, image: tmpRef, platform: entry.spec.TargetPlatform,
+		watch: watch, env: microsandboxCommandEnv(true), runner: p.runner,
+		progressID: buildProgressID, tool: MSBProgressTool,
+		step: MSBStepBuild, fixedStep: true,
+		report: func(u domain.WorkspaceImageBuildProgress) { p.broadcast(entry, u) },
+		onStep: onStep,
 	})
 	if buildErr != nil {
 		if entry.ctx.Err() != nil || errors.Is(buildErr, context.Canceled) {
-			return ImagePrepareResult{}, context.Canceled
+			return "", context.Canceled
 		}
 		sub, _ := subStage.Load().(string)
-		return ImagePrepareResult{}, newMSBError(msbImageStageBuild, sub, buildErr, nonEmptyStr(buildTail, buildErr.Error()), entry.dockerfile)
+		return "", newMSBError(msbImageStageBuild, sub, buildErr, nonEmptyStr(buildTail, buildErr.Error()), entry.dockerfile)
 	}
-	return p.convertAndIndex(entry, tmpRef, workDir, converterCleaned)
-}
-
-func (p *MicrosandboxImagePreparer) convertAndIndex(entry *msbInflight, tmpRef, workDir string, converterCleaned *bool) (ImagePrepareResult, error) {
-	// Best-effort ImageID for managed index diagnostics.
-	var imageID string
-	if out, _, err := p.cmd().Output(entry.ctx, "docker", []string{"image", "inspect", "--format", "{{.Id}}", tmpRef}, microsandboxCommandEnv(false)); err == nil {
-		imageID = strings.TrimSpace(out)
-	}
-	built := BuiltDockerImage{TmpRef: tmpRef, ImageID: imageID, WorkDir: workDir, TargetPlatform: entry.spec.TargetPlatform}
-	var converter ImageConverter = &MicrosandboxImageConverter{
-		StateRoot: p.stateDir, runner: p.runner,
-		TargetRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform,
-		Logf: p.logger(), Recipe: entry.dockerfile, cleanupDone: converterCleaned,
-	}
-	convertCtx := WithDockerBuildProgress(entry.ctx, func(u domain.WorkspaceImageBuildProgress) {
-		p.broadcast(entry, u)
-	})
-	tres, cerr := converter.Convert(convertCtx, built)
-	if cerr != nil {
-		if entry.ctx.Err() != nil || errors.Is(cerr, context.Canceled) {
-			return ImagePrepareResult{}, context.Canceled
-		}
-		return ImagePrepareResult{}, cerr
-	}
-	if entry.ctx.Err() != nil {
-		return ImagePrepareResult{}, context.Canceled
-	}
-	if err := writeMSBIndexRecord(p.stateDir, entry.spec, imageID); err != nil {
-		return ImagePrepareResult{}, &MicrosandboxImageError{Stage: msbImageStageCleanup, Reason: "登记本机镜像索引失败：" + redactMicrosandboxOutput(err.Error())}
-	}
-	return ImagePrepareResult{Driver: domain.SandboxDriverMicrosandbox, ImageRef: tres.ImageRef, TargetPlatform: tres.TargetPlatform, Reused: false}, nil
-}
-
-func writeMSBIndexRecord(stateDir string, spec TargetImageSpec, imageID string) error {
-	record := msbImageIndexRecord{
-		Version: 1, Key: spec.RecipeHash, Ref: spec.Ref, Platform: spec.TargetPlatform,
-		ImageDigest: imageID, CreatedAt: time.Now().UTC().Format(time.RFC3339), ManagedBy: msbManagedByMarker,
-	}
-	raw, err := json.Marshal(record)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return err
-	}
-	tmp := filepath.Join(stateDir, "."+spec.RecipeHash+".tmp-"+newMicrosandboxRandomHex())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(stateDir, spec.RecipeHash+".json")); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	builtOK = true
+	return workDir, nil
 }

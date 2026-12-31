@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,8 +44,8 @@ func TestMSBConverterListFailureDoesNotDeleteUnconfirmedTarget(t *testing.T) {
 		}
 		return "", false, nil
 	}
-	c := &MicrosandboxImageConverter{StateRoot: baseDir, runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
-	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/amd64"})
+	c := &microsandboxImageConverter{stateRoot: baseDir, runner: fake, targetRef: target, targetPlatform: "linux/amd64"}
+	err := c.convert(context.Background(), tmp, workDir)
 	if err == nil {
 		t.Fatal("expected import failure")
 	}
@@ -155,6 +157,40 @@ func TestMSBListenerNoConcurrentOrPostReturnCallbacks(t *testing.T) {
 			if st.afterDone.Load() != 0 {
 				t.Fatalf("round %d listener %d got %d callbacks after returning", round, i, st.afterDone.Load())
 			}
+		}
+	}
+}
+
+// Rework (gate round 2): a verified target must not fail because a write-only
+// sidecar JSON index cannot be written, and success must not emit sidecar index files.
+func TestMSBPreparerNeverFailsOrWritesSidecarIndex(t *testing.T) {
+	fake := newFakeImageCommandRunner()
+	p := newTestMSBPreparer(t, t.TempDir(), fake, "linux", "amd64")
+	df := domainDockerfile("FROM alpine\n", nil)
+	spec := MicrosandboxTargetSpec(df, "linux/amd64")
+	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Non-empty directory at the legacy index path makes os.Rename(tmp, idx) fail.
+	idxDir := filepath.Join(p.stateDir, spec.RecipeHash+".json")
+	if err := os.MkdirAll(idxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(idxDir, "keep-me")
+	if err := os.WriteFile(sentinel, []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.Prepare(context.Background(), ImagePrepareRequest{Driver: domain.SandboxDriverMicrosandbox, Dockerfile: df})
+	if err != nil || res.ImageRef != spec.Ref {
+		t.Fatalf("verified target must succeed regardless of index path writability: %+v %v", res, err)
+	}
+	if raw, rerr := os.ReadFile(sentinel); rerr != nil || string(raw) != "unrelated" {
+		t.Fatalf("legacy index path was touched/overwritten: %q err=%v", string(raw), rerr)
+	}
+	entries, _ := os.ReadDir(p.stateDir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("leftover tmp index file written: %s", e.Name())
 		}
 	}
 }

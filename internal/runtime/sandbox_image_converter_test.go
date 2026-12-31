@@ -465,27 +465,23 @@ func TestMicrosandboxConverterSuccessCleansAndIndependentlyResolves(t *testing.T
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	built := BuiltDockerImage{TmpRef: "agentflow-msb-tmp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:latest", WorkDir: workDir, TargetPlatform: "linux/amd64"}
-	fake.dockerTags[built.TmpRef] = "sha256:abc"
+	tmpRef := "agentflow-msb-tmp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:latest"
+	fake.dockerTags[tmpRef] = "sha256:abc"
 	fake.dockerPlatforms["sha256:abc"] = "linux/amd64"
 
 	var progress []domain.WorkspaceImageBuildProgress
 	ctx := WithDockerBuildProgress(context.Background(), func(p domain.WorkspaceImageBuildProgress) {
 		progress = append(progress, p)
 	})
-	c := &MicrosandboxImageConverter{
-		StateRoot: stateRoot, runner: fake,
-		TargetRef: "agentflow-msb-img-11111111111111111111111111111111:latest", TargetPlatform: "linux/amd64",
+	c := &microsandboxImageConverter{
+		stateRoot: stateRoot, runner: fake,
+		targetRef: "agentflow-msb-img-11111111111111111111111111111111:latest", targetPlatform: "linux/amd64",
 	}
-	res, err := c.Convert(ctx, built)
-	if err != nil {
-		t.Fatalf("Convert failed: %v", err)
-	}
-	if res.ImageRef != c.TargetRef || res.TargetPlatform != "linux/amd64" || res.Reused {
-		t.Fatalf("unexpected result: %+v", res)
+	if err := c.convert(ctx, tmpRef, workDir); err != nil {
+		t.Fatalf("convert failed: %v", err)
 	}
 	// Intermediate tag removed and context/tar directory gone before return.
-	if _, ok := fake.dockerTags[built.TmpRef]; ok {
+	if _, ok := fake.dockerTags[tmpRef]; ok {
 		t.Fatal("temporary Docker tag still exists")
 	}
 	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
@@ -493,12 +489,9 @@ func TestMicrosandboxConverterSuccessCleansAndIndependentlyResolves(t *testing.T
 	}
 	// Order: load < docker image rm <tmpRef> < independent msb list/inspect after cleanup.
 	rmIdx := fake.indexOfCall(func(c fakeCmdCall) bool {
-		return c.Name == "docker" && len(c.Args) == 3 && c.Args[0] == "image" && c.Args[1] == "rm" && c.Args[2] == built.TmpRef
+		return c.Name == "docker" && len(c.Args) == 3 && c.Args[0] == "image" && c.Args[1] == "rm" && c.Args[2] == tmpRef
 	})
 	loadIdx := fake.indexOfCall(func(c fakeCmdCall) bool { return c.Name == "msb" && c.Args[0] == "load" })
-	listAfterRm := fake.indexOfCall(func(c fakeCmdCall) bool {
-		return false
-	})
 	calls := fake.allCalls()
 	independentListIdx := -1
 	for i := rmIdx + 1; i < len(calls); i++ {
@@ -507,9 +500,11 @@ func TestMicrosandboxConverterSuccessCleansAndIndependentlyResolves(t *testing.T
 			break
 		}
 	}
-	_ = listAfterRm
 	if rmIdx < 0 || loadIdx < 0 || rmIdx <= loadIdx || independentListIdx <= rmIdx {
 		t.Fatalf("bad call order: load=%d rm=%d independentList=%d", loadIdx, rmIdx, independentListIdx)
+	}
+	if got := fake.callCount("docker", "image", "rm"); got != 1 {
+		t.Fatalf("intermediate cleanup must run exactly once on success, got %d docker image rm calls", got)
 	}
 	// Never -f on rm, never --local/--remote on msb image list, inspect only after list hit.
 	lastListIdx := -1
@@ -532,7 +527,7 @@ func TestMicrosandboxConverterSuccessCleansAndIndependentlyResolves(t *testing.T
 			}
 		}
 	}
-	if len(progress) == 0 || progress[0].Step != "导入 Microsandbox 镜像" || progress[0].Tool != msbImageProgressTool {
+	if len(progress) == 0 || progress[0].Step != "导入 Microsandbox 镜像" || progress[0].Tool != MSBProgressTool {
 		t.Fatalf("unexpected converter progress: %+v", progress)
 	}
 }
@@ -544,13 +539,13 @@ func TestMicrosandboxConverterArchMismatchSkipsLoadAndCleansTag(t *testing.T) {
 	tmp := "agentflow-msb-tmp-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:latest"
 	fake.dockerTags[tmp] = "sha256:x86"
 	fake.dockerPlatforms["sha256:x86"] = "linux/amd64"
-	c := &MicrosandboxImageConverter{
-		StateRoot: filepath.Dir(workDir), runner: fake,
-		TargetRef: "agentflow-msb-img-22222222222222222222222222222222:latest", TargetPlatform: "linux/arm64",
+	c := &microsandboxImageConverter{
+		stateRoot: filepath.Dir(workDir), runner: fake,
+		targetRef: "agentflow-msb-img-22222222222222222222222222222222:latest", targetPlatform: "linux/arm64",
 	}
-	res, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/arm64"})
-	if err == nil || res.ImageRef != "" {
-		t.Fatalf("expected arch failure, got %+v %v", res, err)
+	err := c.convert(context.Background(), tmp, workDir)
+	if err == nil {
+		t.Fatal("expected arch failure, got nil error")
 	}
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != "arch" {
@@ -567,6 +562,9 @@ func TestMicrosandboxConverterArchMismatchSkipsLoadAndCleansTag(t *testing.T) {
 	}
 	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
 		t.Fatalf("WorkDir must be removed: %v", err)
+	}
+	if got := fake.callCount("docker", "image", "rm"); got != 1 {
+		t.Fatalf("intermediate cleanup must run exactly once on arch failure, got %d", got)
 	}
 }
 
@@ -589,8 +587,8 @@ func TestMicrosandboxConverterLoadFailureCleansPartialTargetAndIntermediate(t *t
 		}
 		return "", false, nil
 	}
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
-	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/amd64"})
+	c := &microsandboxImageConverter{stateRoot: filepath.Dir(workDir), runner: fake, targetRef: target, targetPlatform: "linux/amd64"}
+	err := c.convert(context.Background(), tmp, workDir)
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageImport {
 		t.Fatalf("expected Stage=import, got %v", err)
@@ -611,6 +609,9 @@ func TestMicrosandboxConverterLoadFailureCleansPartialTargetAndIntermediate(t *t
 	if fake.callCount("msb", "image", "remove") == 0 {
 		t.Fatal("expected msb image remove for partial load")
 	}
+	if got := fake.callCount("docker", "image", "rm"); got != 1 {
+		t.Fatalf("intermediate cleanup must run exactly once on load failure, got %d", got)
+	}
 }
 
 func TestMicrosandboxConverterCleanupErrorNotReportedAsSuccess(t *testing.T) {
@@ -622,11 +623,18 @@ func TestMicrosandboxConverterCleanupErrorNotReportedAsSuccess(t *testing.T) {
 	fake.dockerTags[tmp] = "sha256:1"
 	fake.dockerPlatforms["sha256:1"] = "linux/amd64"
 	target := "agentflow-msb-img-44444444444444444444444444444444:latest"
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: target, TargetPlatform: "linux/amd64"}
-	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/amd64"})
+	c := &microsandboxImageConverter{stateRoot: filepath.Dir(workDir), runner: fake, targetRef: target, targetPlatform: "linux/amd64"}
+	err := c.convert(context.Background(), tmp, workDir)
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageCleanup {
 		t.Fatalf("expected Stage=cleanup error, got %v", err)
+	}
+	if got := fake.callCount("docker", "image", "rm"); got != 1 {
+		t.Fatalf("failed cleanup must not be retried by another backstop, got %d docker image rm calls", got)
+	}
+	// Step 4 verified target stays in local msb runtime (not removed on Docker cleanup failure).
+	if _, ok := fake.msbImages[target]; !ok {
+		t.Fatal("verified target must be kept when Docker intermediate cleanup fails")
 	}
 }
 
@@ -674,7 +682,7 @@ func TestMicrosandboxVerifierListAndInspectContract(t *testing.T) {
 	}
 }
 
-func TestDockerTargetConverterReturnsOriginalDockerReference(t *testing.T) {
+func TestDockerBranchAcquireReturnsOriginalPresetReferenceAC21(t *testing.T) {
 	binDir := t.TempDir()
 	logFile := filepath.Join(binDir, "argv.log")
 	dockerScript := `#!/bin/sh
@@ -693,10 +701,15 @@ exit 99
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AGENTFLOW_ISOLATED_IMAGE", "preloaded-isolated:keep")
 
-	c := NewDockerTargetConverter(t.TempDir(), "db", t.TempDir(), domain.DockerfileDefinition{Content: IsolatedDockerfile})
-	res, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: "should-be-ignored:latest"})
-	if err != nil || res.ImageRef != "preloaded-isolated:keep" {
-		t.Fatalf("Docker branch must return original preset reference: %+v %v", res, err)
+	// Production Docker path acquires through Manager.imageCache directly (Q11/D2):
+	// original preset reference, no tmp tag conversion and no Microsandbox import.
+	m := NewManager(t.TempDir())
+	image, release, err := m.imageCache.acquire(context.Background(), t.TempDir(), domain.DockerfileDefinition{Content: IsolatedDockerfile})
+	if release != nil {
+		defer release()
+	}
+	if err != nil || image != "preloaded-isolated:keep" {
+		t.Fatalf("Docker branch must return original preset reference: %q %v", image, err)
 	}
 	raw, _ := os.ReadFile(logFile)
 	logText := string(raw)
@@ -719,8 +732,8 @@ func TestMicrosandboxConverterLoadArchMismatchTextNormalized(t *testing.T) {
 		}
 		return "", false, nil
 	}
-	c := &MicrosandboxImageConverter{StateRoot: filepath.Dir(workDir), runner: fake, TargetRef: "agentflow-msb-img-66666666666666666666666666666666:latest", TargetPlatform: "linux/arm64"}
-	_, err := c.Convert(context.Background(), BuiltDockerImage{TmpRef: tmp, WorkDir: workDir, TargetPlatform: "linux/arm64"})
+	c := &microsandboxImageConverter{stateRoot: filepath.Dir(workDir), runner: fake, targetRef: "agentflow-msb-img-66666666666666666666666666666666:latest", targetPlatform: "linux/arm64"}
+	err := c.convert(context.Background(), tmp, workDir)
 	var imgErr *MicrosandboxImageError
 	if !errors.As(err, &imgErr) || imgErr.Stage != msbImageStageArch || !strings.Contains(err.Error(), "amd64") {
 		t.Fatalf("expected msb load arch mismatch mapped to Stage=arch, got %v", err)
