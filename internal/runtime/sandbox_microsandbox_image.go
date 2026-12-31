@@ -237,52 +237,63 @@ func (p *MicrosandboxImagePreparer) Prepare(ctx context.Context, req ImagePrepar
 	}
 
 	report := DockerBuildProgressObserver(ctx)
-	p.mu.Lock()
-	if p.inflight == nil {
-		p.inflight = map[string]*msbInflight{}
-	}
-	entry := p.inflight[spec.RecipeHash]
+	var entry *msbInflight
+	var lid uint64
 	startWorker := false
-	if entry == nil || entry.cancelled {
-		sharedCtx, cancel := context.WithCancel(context.Background())
-		frozen := req.Dockerfile
-		frozen.Files = domain.CloneStringMap(req.Dockerfile.Files)
-		entry = &msbInflight{
-			spec: spec, dockerfile: frozen,
-			ctx: sharedCtx, cancel: cancel, done: make(chan struct{}),
-			listeners: map[uint64]*msbListener{},
-		}
-		p.inflight[spec.RecipeHash] = entry
-		startWorker = true
-	}
-	p.mu.Unlock()
-
-	// Serialize registration + initial stage delivery under entry.emitMu so a
-	// concurrent broadcast cannot interleave with this listener's first event.
-	lid := uint64(0)
-	var listener *msbListener
-	entry.emitMu.Lock()
-	p.mu.Lock()
-	lid = entry.nextListener
-	entry.nextListener++
-	entry.waiters++
-	var initialStep, initialStepID string
-	if entry.lastStep != "" {
-		initialStep, initialStepID = entry.lastStep, entry.lastStepID
-	}
-	p.mu.Unlock()
-
-	if report != nil {
-		prefix := newMicrosandboxRandomHex()[:10] + fmt.Sprintf("-%d", lid)
-		listener = &msbListener{prefix: prefix, report: report, active: true}
+	for {
 		p.mu.Lock()
-		entry.listeners[lid] = listener
-		p.mu.Unlock()
-		if initialStep != "" {
-			listener.report(domain.WorkspaceImageBuildProgress{ID: prefix + "-" + initialStepID, Step: initialStep, Tool: MSBProgressTool})
+		if p.inflight == nil {
+			p.inflight = map[string]*msbInflight{}
 		}
+		entry = p.inflight[spec.RecipeHash]
+		startWorker = false
+		if entry == nil || entry.cancelled {
+			sharedCtx, cancel := context.WithCancel(context.Background())
+			frozen := req.Dockerfile
+			frozen.Files = domain.CloneStringMap(req.Dockerfile.Files)
+			entry = &msbInflight{
+				spec: spec, dockerfile: frozen,
+				ctx: sharedCtx, cancel: cancel, done: make(chan struct{}),
+				listeners: map[uint64]*msbListener{},
+			}
+			p.inflight[spec.RecipeHash] = entry
+			startWorker = true
+		}
+		p.mu.Unlock()
+
+		// Serialize registration + initial stage delivery under entry.emitMu so a
+		// concurrent broadcast cannot interleave with this listener's first event.
+		// Re-check entry.cancelled under p.mu before registering: if the last waiter
+		// cancelled the entry after our lookup, skip this doomed task (without
+		// starting its worker) and retry with a live shared task.
+		var listener *msbListener
+		entry.emitMu.Lock()
+		p.mu.Lock()
+		if entry.cancelled {
+			p.mu.Unlock()
+			entry.emitMu.Unlock()
+			continue
+		}
+		lid = entry.nextListener
+		entry.nextListener++
+		entry.waiters++
+		var initialStep, initialStepID string
+		if entry.lastStep != "" {
+			initialStep, initialStepID = entry.lastStep, entry.lastStepID
+		}
+		if report != nil {
+			prefix := newMicrosandboxRandomHex()[:10] + fmt.Sprintf("-%d", lid)
+			listener = &msbListener{prefix: prefix, report: report, active: true}
+			entry.listeners[lid] = listener
+		}
+		p.mu.Unlock()
+
+		if listener != nil && initialStep != "" {
+			listener.report(domain.WorkspaceImageBuildProgress{ID: listener.prefix + "-" + initialStepID, Step: initialStep, Tool: MSBProgressTool})
+		}
+		entry.emitMu.Unlock()
+		break
 	}
-	entry.emitMu.Unlock()
 
 	if startWorker {
 		go p.runShared(entry)
@@ -438,8 +449,8 @@ func (p *MicrosandboxImagePreparer) buildAndConvert(entry *msbInflight) (ImagePr
 		return ImagePrepareResult{Driver: domain.SandboxDriverMicrosandbox, ImageRef: entry.spec.Ref, TargetPlatform: entry.spec.TargetPlatform, Reused: true}, nil
 	}
 
+	// Start and Done progress for「本地构建镜像」are emitted once by buildDockerImageWithContext.
 	buildProgressID := "msb-b-" + newMicrosandboxRandomHex()[:12]
-	p.broadcast(entry, domain.WorkspaceImageBuildProgress{ID: buildProgressID, Step: MSBStepBuild, Tool: MSBProgressTool})
 
 	tmpRef := newMicrosandboxTmpRef()
 	workDir, buildErr := p.buildMSBIntermediate(entry, tmpRef, buildProgressID)

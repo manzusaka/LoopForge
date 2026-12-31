@@ -84,12 +84,6 @@ type msbStageState struct {
 	reuseEmitted bool
 }
 
-func (st *msbStageState) sawAnyStage() bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.sawBuild || st.sawImport
-}
-
 func (st *msbStageState) failureStage() string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -97,6 +91,20 @@ func (st *msbStageState) failureStage() string {
 		return "msb_build"
 	}
 	return "msb_import"
+}
+
+// incompleteStage returns the image stage that started progress but has not yet
+// completed, or "" when all observed image stages completed (or none started).
+func (st *msbStageState) incompleteStage() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sawBuild && !st.buildDone {
+		return "msb_build"
+	}
+	if st.sawImport && !st.importDone {
+		return "msb_import"
+	}
+	return ""
 }
 
 // bridgeMSBImageProgress converts Microsandbox progress callbacks into
@@ -227,8 +235,9 @@ func (e *Engine) prepareLocalMicrosandboxImage(ctx context.Context, runID string
 
 // requestWorkspacePrepareRPC runs the Runner workspace Prepare RPC with
 // Microsandbox progress bridging (so progress comes from Runner's actual
-// sandbox-creation branch after it checks reusable running sandboxes). Only
-// emits msb failure run events when image stage progress was actually observed.
+// sandbox-creation branch after it checks reusable running sandboxes).
+// Structured image-prepare errors emit their payload stage; other errors only
+// emit a failure event while an observed image stage is still incomplete.
 func (e *Engine) requestWorkspacePrepareRPC(ctx context.Context, run domain.Run, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
 	isMSB := request.Sandbox != nil && domain.SandboxDriverKey(request.Sandbox.Profile.Driver) == domain.SandboxDriverMicrosandbox
 	if !isMSB {
@@ -243,22 +252,32 @@ func (e *Engine) requestWorkspacePrepareRPC(ctx context.Context, run domain.Run,
 	if msg == "" && err != nil {
 		msg = err.Error()
 	}
-	confirmedImageFailure := response.Code == domain.WorkspaceErrorImagePrepare
-	if canceled || msg == "" || (!st.sawAnyStage() && !confirmedImageFailure) {
+	if canceled || msg == "" {
 		return response, err
 	}
-	// Use stage carried in structured error payload if present, else stage from progress.
-	stageKey := msbStageKeyFromPayload(response.Payload, st.failureStage())
-	e.emitMSBFailureEvents(run.ID, "", stageKey, msg)
+	if response.Code == domain.WorkspaceErrorImagePrepare {
+		// Use stage carried in structured error payload if present, else stage from progress.
+		stageKey := msbStageKeyFromPayload(response.Payload, st.failureStage())
+		e.emitMSBFailureEvents(run.ID, "", stageKey, msg)
+		return response, err
+	}
+	// Non-structured failure after all image stages completed belongs to later
+	// workspace steps (e.g. repository checkout or preparation script), not to
+	// Microsandbox import; only attribute while an image stage is incomplete (AC-16).
+	if stageKey := st.incompleteStage(); stageKey != "" {
+		e.emitMSBFailureEvents(run.ID, "", stageKey, msg)
+	}
 	return response, err
 }
 
 // ensureMicrosandboxImageBeforeEnvironment prepares a Microsandbox target on
 // the remote execution machine via the cancelable prepare_image workspace RPC.
-// Local runs and non-Microsandbox drivers are no-ops here (local env acquisition
-// handles local preparation on cache miss). Must only be called at environment
-// creation boundaries, after admission/slot allocation, never in selection,
-// preflight or queue waiting.
+// Unlike Prepare RPC, prepare_image verifies the local target cache directly
+// without checking for reusable running sandboxes (cache hit skips build/import
+// and only emits reuse progress). Local runs and non-Microsandbox drivers are
+// no-ops here (local env acquisition handles local preparation on cache miss).
+// Must only be called at environment creation boundaries, after admission/slot
+// allocation, never in selection, preflight or queue waiting.
 func (e *Engine) ensureMicrosandboxImageBeforeEnvironment(ctx context.Context, run domain.Run, nodeID string) error {
 	profile, _, err := e.workspaceSandboxProfile(run)
 	if err != nil {

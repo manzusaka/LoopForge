@@ -222,14 +222,15 @@ func (e *Engine) HandleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 				result.Status = 409
 			}
 		case domain.RunnerWorkspaceOperationPrepareImage:
-			var prepRes runtime.ImagePrepareResult
 			if request.Sandbox == nil {
 				result.Error = "frozen sandbox spec is required for prepare_image"
 				result.Status = http.StatusBadRequest
 				break
 			}
 			recipe := runtime.MicrosandboxRecipeFromSpec(request.Sandbox)
-			prepRes, prepErr := e.sandboxes.PrepareMicrosandboxImage(r.Context(), recipe)
+			progressCtx, _, q := e.bridgeMSBImageProgress(r.Context(), run.ID, "")
+			prepRes, prepErr := e.sandboxes.PrepareMicrosandboxImage(progressCtx, recipe)
+			q.closeAndDrain()
 			if prepErr != nil {
 				result.Error = prepErr.Error()
 				result.Status = http.StatusConflict
