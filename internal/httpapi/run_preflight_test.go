@@ -2,12 +2,14 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
@@ -211,5 +213,110 @@ func TestIssueBaseBranchPreflightChecksRemoteHead(t *testing.T) {
 		if store.IssueHasTask(issue.ID) {
 			t.Fatal("preflight created a task")
 		}
+	}
+}
+
+func TestHTTPPreflightMicrosandboxBlockerAndWarnings(t *testing.T) {
+	fx := newSelFixture(t)
+	fx.f.e.ConfigureExecution("msb-pf-http", "host", time.Minute, false)
+	runner := domain.Runner{
+		ID: "msb-pf-http-runner", Name: "MSB PF Runner", OwnerUserID: fx.owner.ID,
+		OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline,
+		Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline}, {Provider: "codex", Status: domain.RuntimeStatusOnline, AuthMode: domain.RuntimeAuthLocal}},
+	}
+	if err := fx.f.s.RegisterRunner(runner, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.f.s.SetRunnerSharedProjects(runner.ID, fx.owner.ID, []string{selProj1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.f.s.SetRunnerRunLimit(runner.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	reportAdmissionRunnerHTTP(t, fx.f.s, runner.ID, false, true) // doctor fail
+
+	msb := msbAutoPutAsset(t, fx.f.s, domain.SandboxProfile{
+		ID: "msb-pf-http-box", Name: "MSB Preflight Box", ProjectID: selProj1, Driver: domain.SandboxDriverMicrosandbox,
+		Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine:3.20\n"},
+	})
+	wf := domain.WorkflowDefinition{
+		ID: "msb-pf-http-wf", Name: "MSB PF WF", ProjectID: selProj1, Version: 1, Status: "published",
+		AutoSelectSandbox: false, SandboxProfileID: msb.ID,
+		Nodes: []domain.WorkflowNode{{ID: "build", Name: "Build", Type: "script", ScriptLanguage: "shell", Script: "true"}},
+	}
+	if err := fx.f.s.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
+	}
+	// Manual runner binding through project preference and issue binding.
+	if err := fx.f.s.SetProjectRunnerPreference(fx.owner.ID, selProj1, runner.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	repoDef := domain.Repository{ID: "msb-pf-http-repo", ProjectID: selProj1, Name: "pf-repo", Provider: domain.RepositoryProviderHTTPS, CloneURL: "https://git.example.test/pf-repo.git", DefaultBranch: "main"}
+	if err := fx.f.s.PutRepository(repoDef); err != nil {
+		t.Fatal(err)
+	}
+	issue := domain.Issue{ID: "msb-pf-http-issue", ProjectID: selProj1, Title: "MSB issue", Status: "todo", WorkflowID: wf.ID, RepositoryID: repoDef.ID, ExecutionRunnerID: runner.ID}
+	if err := fx.f.s.PutIssue(issue); err != nil {
+		t.Fatal(err)
+	}
+	modelCalls := 0
+	fx.f.e.SelectSOPSandbox = func(_ context.Context, sel engine.SOPSandboxSelection) string {
+		modelCalls++
+		if len(sel.Candidates) > 0 {
+			return sel.Candidates[0].ID
+		}
+		return ""
+	}
+	runsBefore := len(fx.f.s.Runs())
+
+	manual := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
+		map[string]any{"workflowId": wf.ID, "projectId": selProj1, "repositoryId": repoDef.ID}, http.StatusOK)
+	if manual.Blocker == "" || manual.Sandbox != msb.Name || !strings.Contains(manual.Blocker, "msb doctor") {
+		t.Fatalf("AC-10 manual preflight expected blocker with msb doctor and MSB sandbox kept: %+v", manual)
+	}
+	dispatchPre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issue.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
+	if dispatchPre.Blocker == "" || dispatchPre.Sandbox != msb.Name || modelCalls != 0 || len(fx.f.s.Runs()) != runsBefore {
+		t.Fatalf("AC-10 dispatch-preflight: %+v modelCalls=%d runsDelta=%d", dispatchPre, modelCalls, len(fx.f.s.Runs())-runsBefore)
+	}
+
+	// Recover and recheck with unchanged params.
+	reportAdmissionRunnerHTTP(t, fx.f.s, runner.ID, true, true)
+	manualOK := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
+		map[string]any{"workflowId": wf.ID, "projectId": selProj1, "repositoryId": repoDef.ID}, http.StatusOK)
+	dispatchOK := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issue.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
+	if manualOK.Blocker != "" || dispatchOK.Blocker != "" || modelCalls != 0 {
+		t.Fatalf("expected recovered preflight without blocker/model: manual=%+v dispatch=%+v", manualOK.Blocker, dispatchOK.Blocker)
+	}
+
+	// AC-12 ready but full (RunLimit=1 occupied) -> warning containing queue hint, Blocker=="".
+	if err := fx.f.s.PutRun(domain.Run{ID: "msb-pf-http-occupy", Status: "running", AdmissionState: "held",
+		ExecutionContext: domain.TelemetryContext{ProjectID: selProj1, ResponsibleUserID: fx.owner.ID, ExecutionRunnerID: runner.ID},
+		CreatedAt:        time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	full := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
+		map[string]any{"workflowId": wf.ID, "projectId": selProj1, "repositoryId": repoDef.ID}, http.StatusOK)
+	hasQueue := false
+	for _, w := range full.Warnings {
+		if strings.Contains(w, "排队") {
+			hasQueue = true
+		}
+	}
+	if full.Blocker != "" || !hasQueue || len(fx.f.s.Runs()) != runsBefore+1 {
+		t.Fatalf("AC-12 HTTP full queue warning expected: blocker=%q warnings=%v", full.Blocker, full.Warnings)
+	}
+}
+
+func reportAdmissionRunnerHTTP(t *testing.T, s *repo.Store, runnerID string, doctorOK, dockerOK bool) {
+	t.Helper()
+	r, ok := s.Runner(runnerID)
+	if !ok {
+		t.Fatal("runner missing", runnerID)
+	}
+	now := time.Now().UTC()
+	if err := s.ApplyRunnerMicrosandboxReport(runnerID, domain.MicrosandboxReport{
+		OnlineSeq: r.OnlineSeq, DoctorReady: &doctorOK, DockerReady: &dockerOK, CheckedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

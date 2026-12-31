@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -686,5 +687,555 @@ func TestAutoAssignOfflineCloudPoolGracePublishesFailureAndRetries(t *testing.T)
 	got := f.state(waiting.ID, "running")
 	if got.ExecutionContext.ExecutionRunnerID != pool.ID || got.ConcurrencyExempt {
 		t.Fatalf("retried auto-assign run did not bind to recovered pool runner: %+v", got)
+	}
+}
+
+func putStartMSBRunner(t *testing.T, s *repo.Store, id string, owner int64, sharedProjects []string) domain.Runner {
+	t.Helper()
+	r := domain.Runner{
+		ID: id, Name: id, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+		Status: domain.RunnerStatusOnline, OwnerUserID: owner,
+	}
+	if err := s.RegisterRunner(r, false); err != nil {
+		t.Fatal(err)
+	}
+	if owner > 0 && len(sharedProjects) > 0 {
+		if err := s.SetRunnerSharedProjects(id, owner, sharedProjects); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+func TestMicrosandboxStartFixedRunnerNeverSwitchesMachine(t *testing.T) {
+	e, s := retryEngine(t)
+	e.ConfigureExecution("msb-start-fixed", "host", time.Minute, false)
+	projectID := "msb-start-p"
+	if err := s.PutProject(domain.Project{ID: projectID, Key: "MSBSP", Name: "p", OwnerID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	msb := putMicrosandboxAsset(t, s, "msb-start-fixed-box", projectID, false, "JDK 21")
+	a := putStartMSBRunner(t, s, "msb-start-a", 1, []string{projectID})
+	b := putStartMSBRunner(t, s, "msb-start-b", 1, []string{projectID})
+	setRunnerMSBReadiness(t, s, a.ID, "unready")
+	setRunnerMSBReadiness(t, s, b.ID, "ready")
+
+	wf := domain.WorkflowDefinition{
+		ID: "msb-start-fixed-wf", Name: "MSB fixed", ProjectID: projectID, Version: 1, Status: "published",
+		AutoSelectSandbox: false, SandboxProfileID: msb.ID,
+		Nodes: []domain.WorkflowNode{{ID: "n1", Name: "Run", Type: "script", Script: "true"}},
+	}
+	if err := s.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
+	}
+	runsBefore := len(s.Runs())
+	ecManual := domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1, ExecutionRunnerID: a.ID, ExecutionPinned: true}
+
+	// AC-14 manual fixed A unready while B ready -> reject, no new run, no switch to B.
+	if _, err := e.StartWithRepositoriesContext(wf.ID, "run", nil, ecManual); err == nil {
+		t.Fatal("AC-14 expected error for unready fixed runner A")
+	}
+	if len(s.Runs()) != runsBefore {
+		t.Fatal("AC-14 created a run for unready fixed A")
+	}
+
+	// Workflow/issue runner binding pinned to A (WorkflowRunnerPinned via IssueRunnerID).
+	ecIssue := domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1, IssueRunnerID: a.ID}
+	if _, err := e.StartWithRepositoriesContext(wf.ID, "dispatch", nil, ecIssue); err == nil {
+		t.Fatal("AC-14 expected error for issue-pinned unready A")
+	}
+	if len(s.Runs()) != runsBefore {
+		t.Fatal("AC-14 issue binding queued/created run on unready A")
+	}
+
+	// A ready -> uses A only (both manual and pinned).
+	setRunnerMSBReadiness(t, s, a.ID, "ready")
+	run, err := e.StartWithRepositoriesContext(wf.ID, "run", nil, ecManual)
+	if err != nil || run.ExecutionContext.ExecutionRunnerID != a.ID || run.WorkflowSnapshot.SandboxSnapshot == nil ||
+		run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-14 ready A should start on A: runner=%q status=%q err=%v", run.ExecutionContext.ExecutionRunnerID, run.Status, err)
+	}
+	pinnedRun, err := e.StartWithRepositoriesContext(wf.ID, "dispatch", nil, ecIssue)
+	if err != nil || pinnedRun.ExecutionContext.ExecutionRunnerID != a.ID {
+		t.Fatalf("AC-14 ready issue-pinned A should bind A: runner=%q err=%v", pinnedRun.ExecutionContext.ExecutionRunnerID, err)
+	}
+}
+
+func TestMicrosandboxStartAutoAssignOnlyReadyAuthorizedCapacity(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-aa-start-box", f.ec.ProjectID, false, "JDK 21")
+	wf, _ := f.s.Workflow(f.wf.ID)
+	wf.AutoSelectSandbox = true
+	f.putWorkflow(wf)
+
+	mkShared := func(id string, owner int64, shared bool) domain.Runner {
+		r := domain.Runner{ID: id, Name: id, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+			Status: domain.RunnerStatusOnline, OwnerUserID: owner,
+			Runtimes: []domain.RunnerRuntime{
+				{Provider: "terminal", Status: domain.RuntimeStatusOnline},
+				{Provider: "codex", Status: domain.RuntimeStatusOnline, AuthMode: domain.RuntimeAuthLocal},
+			}}
+		if err := f.s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+		if shared {
+			if err := f.s.SetRunnerSharedProjects(id, owner, []string{f.ec.ProjectID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r
+	}
+	// A: idle unready; B: ready free; C: ready full (RunLimit 1); D: ready but not shared to project.
+	a := mkShared("msb-aa-a", 1, true)
+	b := mkShared("msb-aa-b", 1, true)
+	c := mkShared("msb-aa-c", 1, true)
+	d := mkShared("msb-aa-d", 99, false)
+	for _, r := range []domain.Runner{a, b, c} {
+		setRunnerMSBReadiness(t, f.s, r.ID, "ready")
+	}
+	setRunnerMSBReadiness(t, f.s, a.ID, "unready")
+	setRunnerMSBReadiness(t, f.s, d.ID, "ready")
+	f.limit(c.ID, 1)
+	if err := f.s.PutRun(domain.Run{ID: "msb-aa-c-busy", Status: "running", AdmissionState: "held",
+		ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionRunnerID: c.ID}, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string { return msb.ID }
+	ec := f.ec // auto runner mode
+	run, err := f.e.StartWithRepositoriesContext(f.wf.ID, "auto", nil, ec)
+	if err != nil || run.ExecutionContext.ExecutionRunnerID != b.ID {
+		t.Fatalf("AC-15 only ready authorized machine B with capacity should take run: got %q err=%v", run.ExecutionContext.ExecutionRunnerID, err)
+	}
+
+	// AC-18 b unready, only C ready but full -> first submission enters project-auto queue (not rejected, not bound to A/B).
+	setRunnerMSBReadiness(t, f.s, b.ID, "unready")
+	qrun, qerr := f.e.StartWithRepositoriesContext(f.wf.ID, "auto queue", nil, ec)
+	if qerr != nil || qrun.Status != "queued" {
+		t.Fatalf("AC-18 ready-but-full autoAssign should queue first submission: status=%q err=%v", qrun.Status, qerr)
+	}
+	if err := f.e.Cancel(qrun.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// AC-23 autoAssign with ALL candidates unready -> reject even though Docker available, no downgrade, no queue.
+	setRunnerMSBReadiness(t, f.s, c.ID, "unready")
+	runsBefore := len(f.s.Runs())
+	if _, err := f.e.StartWithRepositoriesContext(f.wf.ID, "auto again", nil, ec); err == nil {
+		t.Fatal("AC-23 expected autoAssign start rejection when no ready MSB candidates")
+	}
+	if len(f.s.Runs()) != runsBefore {
+		t.Fatal("AC-23 autoAssign created a run when no ready candidates")
+	}
+
+	// AC-24: selection returns MSB while unready, admission gets current-epoch ready -> proceed on MSB.
+	f.e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string {
+		setRunnerMSBReadiness(t, f.s, a.ID, "ready")
+		return msb.ID
+	}
+	run2, err := f.e.StartWithRepositoriesContext(f.wf.ID, "auto recovered", nil, ec)
+	if err != nil || run2.ExecutionContext.ExecutionRunnerID != a.ID ||
+		run2.WorkflowSnapshot.SandboxSnapshot == nil || run2.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-24 start after readiness recovered during selection must proceed on A with MSB: runner=%q err=%v", run2.ExecutionContext.ExecutionRunnerID, err)
+	}
+}
+
+func TestMicrosandboxStartAC23NoFallbackAcrossThreeSources(t *testing.T) {
+	for _, source := range []string{"explicit", "preferred", "agent"} {
+		t.Run(source, func(t *testing.T) {
+			e, s := retryEngine(t)
+			e.ConfigureExecution("msb-ac23", "host", time.Minute, false)
+			projectID := "msb-ac23-p"
+			if err := s.PutProject(domain.Project{ID: projectID, Key: "AC23", Name: "p", OwnerID: 1}); err != nil {
+				t.Fatal(err)
+			}
+			msb := putMicrosandboxAsset(t, s, "msb-ac23-"+source, projectID, false, "JDK 21")
+			// Default docker profile exists from OpenTest; ensure a project docker candidate too.
+			dockerBox := domain.SandboxProfile{ID: "docker-ac23-" + source, Name: "docker", ProjectID: projectID, Driver: domain.SandboxDriverDocker, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine\n"}}
+			if err := s.PutSandbox(dockerBox); err != nil {
+				t.Fatal(err)
+			}
+			runner := putStartMSBRunner(t, s, "msb-ac23-r-"+source, 1, []string{projectID})
+			setRunnerMSBReadiness(t, s, runner.ID, "unready")
+			if err := s.PutRepository(domain.Repository{ID: "msb-ac23-repo-" + source, Name: "r", ProjectID: projectID, PreferredSandboxID: ""}); err != nil {
+				t.Fatal(err)
+			}
+			wf := domain.WorkflowDefinition{
+				ID: "msb-ac23-wf-" + source, Name: "wf", ProjectID: projectID, Version: 1, Status: "published",
+				AutoSelectSandbox: true, SandboxProfileID: msb.ID,
+				Nodes: []domain.WorkflowNode{{ID: "n1", Name: "Run", Type: "script", Script: "true"}},
+			}
+			var repos []domain.RepositoryContext
+			switch source {
+			case "explicit":
+				wf.AutoSelectSandbox = false
+			case "preferred":
+				if err := s.PutRepository(domain.Repository{ID: "msb-ac23-repo-" + source, Name: "r", ProjectID: projectID, PreferredSandboxID: msb.ID}); err != nil {
+					t.Fatal(err)
+				}
+				repos = []domain.RepositoryContext{{RepositoryID: "msb-ac23-repo-" + source}}
+			}
+			if err := s.PutWorkflow(wf); err != nil {
+				t.Fatal(err)
+			}
+			modelCalls := 0
+			e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string { modelCalls++; return msb.ID }
+			if err := s.SetProjectRunnerPreference(1, projectID, runner.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			runsBefore := len(s.Runs())
+			if _, err := e.StartWithRepositoriesContext(wf.ID, "go", repos, domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1}); err == nil {
+				t.Fatalf("AC-23 %s source must reject unready MSB even with Docker available", source)
+			}
+			if len(s.Runs()) != runsBefore {
+				t.Fatal("AC-23 rejection left a run row or queued fallback")
+			}
+			if source == "preferred" && modelCalls != 0 {
+				t.Fatalf("preferred MSB must skip model, got %d calls", modelCalls)
+			}
+			if source == "agent" && modelCalls != 1 {
+				t.Fatalf("agent selection must keep model call once (got %d)", modelCalls)
+			}
+			// Preferences and repository preferred sandbox remain unmodified.
+			rd, _ := s.Repository("msb-ac23-repo-" + source)
+			if source == "preferred" && rd.PreferredSandboxID != msb.ID {
+				t.Fatalf("AC-23 repository preference changed: %q", rd.PreferredSandboxID)
+			}
+			// Restore ready: same selection continues on original MSB asset (AC-24 for fixed).
+			setRunnerMSBReadiness(t, s, runner.ID, "ready")
+			r, err := e.StartWithRepositoriesContext(wf.ID, "go", repos, domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1})
+			if err != nil || r.WorkflowSnapshot.SandboxProfileID != msb.ID || r.ExecutionContext.ExecutionRunnerID != runner.ID {
+				t.Fatalf("AC-24 expected ready recovery on original MSB and runner A: profile=%s runner=%s err=%v", r.WorkflowSnapshot.SandboxProfileID, r.ExecutionContext.ExecutionRunnerID, err)
+			}
+		})
+	}
+}
+
+func TestMicrosandboxCheckAutoRunReachableGraceAndOnlineUnready(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-reach-box", f.ec.ProjectID, false, "JDK 21")
+	f.s.SetPlatformRunnerRunLimit(5, 1)
+
+	mkRunner := func(id string, owner int64, labels []string) domain.Runner {
+		r := domain.Runner{ID: id, Name: id, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+			Status: domain.RunnerStatusOnline, OwnerUserID: owner, Labels: labels,
+			Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline}, {Provider: "codex", Status: domain.RuntimeStatusOnline, AuthMode: domain.RuntimeAuthLocal}}}
+		if err := f.s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+		if owner > 0 {
+			if err := f.s.SetRunnerSharedProjects(id, owner, []string{f.ec.ProjectID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r
+	}
+	markOfflineAt := func(id string, at time.Time) {
+		if err := f.s.DB.Table("runners").Where("id = ?", id).Updates(map[string]any{"status": domain.RunnerStatusOffline, "last_seen_at": at, "updated_at": at}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Scenario 1: A last ready goes offline at t0, B went offline earlier at t0-30m; QueueEnteredAt even earlier (t0-20m).
+	a := mkRunner("msb-reach-a", 0, []string{"auto-pool"})
+	b := mkRunner("msb-reach-b", 1, nil)
+	nowBase := time.Now().UTC()
+	offlineA := nowBase.Add(-30 * time.Second)
+	setRunnerMSBReadiness(t, f.s, a.ID, "ready") // report written while online, then A went offline -> must not count
+	markOfflineAt(b.ID, offlineA.Add(-10*time.Minute))
+	markOfflineAt(a.ID, offlineA)
+	// force A offline status again since setRunnerMSBReadiness doesn't touch status, verify runner record:
+	ar, _ := f.s.Runner(a.ID)
+	if ar.Status != domain.RunnerStatusOffline {
+		t.Fatalf("A should be offline, got %s", ar.Status)
+	}
+
+	run := domain.Run{ID: "reach-run", Status: "queued", QueueEnteredAt: offlineA.Add(-20 * time.Minute),
+		ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionPool: domain.ExecutionPoolProjectAuto},
+		WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb}}}
+
+	gotSince := runnerOfflineSince(ar)
+	if diff := gotSince.Sub(offlineA).Abs(); diff > 2*time.Second {
+		t.Fatalf("runnerOfflineSince %v far from offlineA %v (ar updated=%v lastSeen=%v)", gotSince, offlineA, ar.UpdatedAt, ar.LastSeenAt)
+	}
+	graceStart := gotSince // >= QueueEnteredAt
+	// Exactly 2m inside grace, +1ms fails.
+	if msg := f.e.checkAutoRunReachable(run, graceStart.Add(2*time.Minute)); msg != "" {
+		t.Fatalf("exactly 2m must still be within grace: %s", msg)
+	}
+	if msg := f.e.checkAutoRunReachable(run, graceStart.Add(2*time.Minute+time.Millisecond)); msg == "" {
+		t.Fatal("over 2m must return failure reason")
+	}
+
+	// Scenario 2: B online but unready (with heartbeats) must NOT block/reset/extend the timer.
+	setRunnerMSBReadiness(t, f.s, b.ID, "unready")
+	if err := f.s.DB.Table("runners").Where("id = ?", b.ID).Updates(map[string]any{"status": domain.RunnerStatusOnline, "last_seen_at": time.Now().UTC(), "updated_at": time.Now().UTC()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if msg := f.e.checkAutoRunReachable(run, graceStart.Add(2*time.Minute)); msg != "" {
+		t.Fatalf("B online unready must not break grace at 2m: %s", msg)
+	}
+	if msg := f.e.checkAutoRunReachable(run, graceStart.Add(2*time.Minute+time.Millisecond)); msg == "" {
+		t.Fatal("B online unready must not prevent failing after 2m")
+	}
+
+	// Within grace B recovers effective readiness -> reachable "" even while still full of capacity waits.
+	setRunnerMSBReadiness(t, f.s, b.ID, "ready")
+	if msg := f.e.checkAutoRunReachable(run, graceStart.Add(3*time.Minute)); msg != "" {
+		t.Fatalf("other candidate B recovered effective ready must make run reachable regardless of grace: %s", msg)
+	}
+}
+
+func TestMicrosandboxAutoRunReachableAllOnlineUnreadyFailsImmediatelyAndDequeueSkipsUnready(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-aa-q-box", f.ec.ProjectID, false, "JDK 21")
+	wf, _ := f.s.Workflow(f.wf.ID)
+	wf.AutoSelectSandbox = false
+	wf.SandboxProfileID = msb.ID
+	f.putWorkflow(wf)
+
+	mkShared := func(id string) domain.Runner {
+		r := domain.Runner{ID: id, Name: id, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+			Status: domain.RunnerStatusOnline, OwnerUserID: 1,
+			Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline}, {Provider: "codex", Status: domain.RuntimeStatusOnline, AuthMode: domain.RuntimeAuthLocal}}}
+		if err := f.s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.SetRunnerSharedProjects(id, 1, []string{f.ec.ProjectID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.SetRunnerRunLimit(id, 1); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a := mkShared("msb-q-a")
+	b := mkShared("msb-q-b")
+	setRunnerMSBReadiness(t, f.s, a.ID, "ready")
+	setRunnerMSBReadiness(t, f.s, b.ID, "ready")
+	// Occupy both so first submit queues on project-auto.
+	for i, id := range []string{a.ID, b.ID} {
+		run := domain.Run{ID: []string{"msb-q-occ-a", "msb-q-occ-b"}[i], Status: "running", AdmissionState: "held",
+			ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionRunnerID: id}, CreatedAt: time.Now().UTC()}
+		if err := f.s.PutRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ec := f.ec
+	r1, err := f.e.StartWithRepositoriesContext(wf.ID, "q1", nil, ec)
+	if err != nil || r1.Status != "queued" {
+		t.Fatalf("expected first MSB auto run queued when all ready full: status=%q err=%v", r1.Status, err)
+	}
+	hasQueueEvent := false
+	for _, ev := range r1.Events {
+		if ev.Type == "run.queued" {
+			hasQueueEvent = true
+		}
+	}
+	if !hasQueueEvent {
+		t.Fatalf("expected run.queued reason event on first queued run: %+v", r1.Events)
+	}
+
+	// Release A's slot while A becomes unready -> unready A release must NOT trigger assignment to A or failure (B still ready full).
+	setRunnerMSBReadiness(t, f.s, a.ID, "unready")
+	occA, _ := f.s.RunState("msb-q-occ-a")
+	occA.Status = "succeeded"
+	if err := f.s.PutRun(occA); err != nil {
+		t.Fatal(err)
+	}
+	f.e.promoteQueuedRuns()
+	r1After, _ := f.s.RunState(r1.ID)
+	if r1After.Status != "queued" || r1After.ExecutionContext.ExecutionRunnerID != "" {
+		t.Fatalf("unready A slot release must neither assign to A nor fail run: status=%s runner=%q", r1After.Status, r1After.ExecutionContext.ExecutionRunnerID)
+	}
+
+	// AC-20: all candidates online but unready -> next promotion pass fails run immediately (no 2m wait).
+	setRunnerMSBReadiness(t, f.s, b.ID, "unready")
+	f.e.promoteQueuedRuns()
+	r1Failed, _ := f.s.RunState(r1.ID)
+	if r1Failed.Status != "failed" || r1Failed.AdmissionState != "unstarted" {
+		t.Fatalf("AC-20 all-online unready must fail immediately on schedule check: status=%s admission=%s", r1Failed.Status, r1Failed.AdmissionState)
+	}
+	if r1Failed.WorkflowSnapshot.SandboxSnapshot == nil || r1Failed.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatal("AC-20 failure must not change frozen sandbox snapshot driver")
+	}
+	hasFailedEvent := slices.ContainsFunc(r1Failed.Events, func(ev domain.RunEvent) bool { return ev.Type == domain.RunEventFailed })
+	if !hasFailedEvent {
+		t.Fatalf("expected RunEventFailed reason event, got %+v", r1Failed.Events)
+	}
+}
+
+func TestMicrosandboxAutoRunOfflineGraceIntegrationInDB(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-grace-db-box", f.ec.ProjectID, false, "JDK 21")
+	wf, _ := f.s.Workflow(f.wf.ID)
+	wf.AutoSelectSandbox = false
+	wf.SandboxProfileID = msb.ID
+	f.putWorkflow(wf)
+
+	poolRunner := domain.Runner{ID: "msb-grace-pool-a", Name: "pool", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+		Status: domain.RunnerStatusOnline, Labels: []string{"auto-pool"}}
+	if err := f.s.RegisterRunner(poolRunner, false); err != nil {
+		t.Fatal(err)
+	}
+	setRunnerMSBReadiness(t, f.s, poolRunner.ID, "ready")
+	// Pool runner on platform bucket: limit 1 occupied by a platform run -> autoAssign elastic queue.
+	f.s.SetPlatformRunnerRunLimit(1, 1)
+	if err := f.s.PutRun(domain.Run{ID: "msb-grace-occ", Status: "running", AdmissionState: "held",
+		ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionPool: domain.ExecutionModeCloud, ExecutionRunnerID: poolRunner.ID}, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := f.e.StartWithRepositoriesContext(wf.ID, "grace", nil, f.ec)
+	if err != nil || run.Status != "queued" {
+		t.Fatalf("expected queued run: status=%q err=%v", run.Status, err)
+	}
+	// Move offline timestamp after QueueEnteredAt to t0 = now-30s (still inside grace).
+	t0 := time.Now().UTC().Add(-30 * time.Second)
+	f.s.DB.Table("runs").Where("id = ?", run.ID).Update("queue_entered_at", t0.Add(-10*time.Minute))
+	f.s.DB.Table("runners").Where("id = ?", poolRunner.ID).Updates(map[string]any{"status": domain.RunnerStatusOffline, "last_seen_at": t0, "updated_at": t0})
+	// Re-read queued run so QueueEnteredAt is preserved from DB (set before offline).
+	_, err = f.s.PromoteQueuedRunsWithAuto(f.e.autoAssignEvaluator())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := f.s.RunState(run.ID)
+	if stored.Status != "queued" {
+		t.Fatalf("within 2m offline grace run must stay queued, got %s", stored.Status)
+	}
+	// Now push offline timestamp past 2m -> scheduler check marks failed/unstarted.
+	past := time.Now().UTC().Add(-2*time.Minute - 5*time.Second)
+	f.s.DB.Table("runners").Where("id = ?", poolRunner.ID).Updates(map[string]any{"last_seen_at": past, "updated_at": past})
+	if _, err := f.s.PromoteQueuedRunsWithAuto(f.e.autoAssignEvaluator()); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ = f.s.RunState(run.ID)
+	if stored.Status != "failed" || stored.AdmissionState != "unstarted" {
+		t.Fatalf("over 2m offline grace must fail run to failed/unstarted, got %s/%s", stored.Status, stored.AdmissionState)
+	}
+	if stored.WorkflowSnapshot.SandboxSnapshot == nil || stored.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatal("timeout failure changed frozen sandbox snapshot")
+	}
+	if !slices.ContainsFunc(stored.Events, func(ev domain.RunEvent) bool { return ev.Type == domain.RunEventFailed }) {
+		t.Fatal("missing failure reason event")
+	}
+}
+
+func TestMicrosandboxAutoAssignReconnectStaleEpochNotAdmitted(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-stale-epoch-box", f.ec.ProjectID, false, "JDK 21")
+	r := domain.Runner{ID: "msb-stale-pool", Name: "stale", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline, Labels: []string{"auto-pool"}}
+	if err := f.s.RegisterRunner(r, false); err != nil {
+		t.Fatal(err)
+	}
+	setRunnerMSBReadiness(t, f.s, r.ID, "ready")
+	// Simulate reconnect: new online_seq without a new current-epoch report.
+	if err := f.s.RegisterRunner(domain.Runner{ID: r.ID, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline, Labels: []string{"auto-pool"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.s.Runner(r.ID)
+	if domain.MicrosandboxEffectiveReady(got, &got.Microsandbox.MicrosandboxStatus) {
+		t.Fatal("precondition: reconnected runner with old report must not be effective ready")
+	}
+	planRun := domain.Run{ID: "stale-plan-run", WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb}}, ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionPool: domain.ExecutionPoolProjectAuto}}
+	_, ok := f.e.autoAssignPlan(planRun, repo.PlatformAdmissionBucketKey, nil)
+	if ok {
+		t.Fatal("autoAssignPlan must not bind reconnected MSB run to runner without current-epoch report")
+	}
+}
+
+func TestMicrosandboxElasticCancelVsPromoteConcurrency(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-elastic-cancel-box", f.ec.ProjectID, false, "JDK 21")
+	for i := 0; i < 8; i++ {
+		run := domain.Run{ID: fmt.Sprintf("msb-el-cancel-%d", i), Status: "running",
+			ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionPool: domain.ExecutionPoolProjectAuto},
+			WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb}}}
+		if err := f.s.EnqueueProjectAutoRun(run); err != nil {
+			t.Fatal(err)
+		}
+		eval := &repo.AutoAssignEvaluator{
+			EvaluateAutoRun: func(r domain.Run, target string, _ *domain.Runner) (repo.AutoAssignPlan, bool) {
+				return repo.AutoAssignPlan{ExecutionContext: r.ExecutionContext}, false
+			},
+		}
+		// Use permissive plan callback for platform bucket to race promotion with cancel.
+		eval.EvaluateAutoRun = func(r domain.Run, target string, _ *domain.Runner) (repo.AutoAssignPlan, bool) {
+			if target != repo.PlatformAdmissionBucketKey {
+				return repo.AutoAssignPlan{}, false
+			}
+			ec := r.ExecutionContext
+			ec.ExecutionRunnerID = ""
+			ec.ExecutionPool = domain.ExecutionPoolProjectAuto
+			ec.ExecutionMode = domain.ExecutionModeCloud
+			return repo.AutoAssignPlan{ExecutionContext: ec, EventMessage: "test"}, true
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = f.e.Cancel(run.ID) }()
+		go func() { defer wg.Done(); _, _ = f.s.PromoteQueuedRunsWithAuto(eval) }()
+		wg.Wait()
+		got, _ := f.s.RunState(run.ID)
+		if got.Status == "cancelled" && got.AdmissionState != "unstarted" {
+			t.Fatalf("cancelled run admission_state=%s", got.AdmissionState)
+		}
+		// Now ensure runner doesn't stay online holding it: set target platform limit to 0 then re-promote after cancellation.
+		if got.Status != "cancelled" {
+			if err := f.e.Cancel(run.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := f.s.PromoteQueuedRunsWithAuto(eval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		final, _ := f.s.RunState(run.ID)
+		if final.Status != "cancelled" {
+			t.Fatalf("cancelled elastic run later promoted: status=%s", final.Status)
+		}
+	}
+}
+
+func TestMicrosandboxAutoAssignPoolNodesNotCollapsedBeforeReadiness(t *testing.T) {
+	f := newAutoAssignFixture(t)
+	msb := putMicrosandboxAsset(t, f.s, "msb-pool-collapse-box", f.ec.ProjectID, false, "JDK 21")
+	wf, _ := f.s.Workflow(f.wf.ID)
+	wf.AutoSelectSandbox = false
+	wf.SandboxProfileID = msb.ID
+	f.putWorkflow(wf)
+
+	p1 := domain.Runner{ID: "msb-collapse-p1", Name: "p1", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline, Labels: []string{"auto-pool"}}
+	p2 := domain.Runner{ID: "msb-collapse-p2", Name: "p2", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline, Labels: []string{"auto-pool"}}
+	for _, r := range []domain.Runner{p1, p2} {
+		if err := f.s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRunnerMSBReadiness(t, f.s, p1.ID, "unready")
+	setRunnerMSBReadiness(t, f.s, p2.ID, "ready")
+	f.s.SetPlatformRunnerRunLimit(5, 1)
+
+	// Run 30 times: random platform dedup before readiness must never cause false rejection or bind to unready p1.
+	for i := 0; i < 30; i++ {
+		run, err := f.e.StartWithRepositoriesContext(wf.ID, "pool auto", nil, f.ec)
+		if err != nil {
+			t.Fatalf("iteration %d falsely rejected when pool node p2 is MSB-ready: %v", i, err)
+		}
+		if run.ExecutionContext.ExecutionRunnerID != p2.ID {
+			t.Fatalf("iteration %d expected ready pool node p2, got runner=%q status=%s", i, run.ExecutionContext.ExecutionRunnerID, run.Status)
+		}
+		if err := f.s.PutRun(func() domain.Run { r, _ := f.s.RunState(run.ID); r.Status = "succeeded"; return r }()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// When p2 (only ready pool node) is full (platform bucket full at limit 1), first submit must QUEUE rather than reject.
+	f.s.SetPlatformRunnerRunLimit(1, 1)
+	if err := f.s.PutRun(domain.Run{ID: "msb-collapse-plat-occ", Status: "running", AdmissionState: "held",
+		ExecutionContext: domain.TelemetryContext{ProjectID: f.ec.ProjectID, ResponsibleUserID: 1, ExecutionPool: domain.ExecutionModeCloud, ExecutionRunnerID: p2.ID}, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	queuedRun, err := f.e.StartWithRepositoriesContext(wf.ID, "pool full", nil, f.ec)
+	if err != nil || queuedRun.Status != "queued" {
+		t.Fatalf("AC-18 platform bucket full with ready p2 should queue: status=%s err=%v", queuedRun.Status, err)
 	}
 }

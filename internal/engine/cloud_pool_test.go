@@ -183,3 +183,101 @@ func TestBindPoolRunnerWaitCanBeCanceled(t *testing.T) {
 		t.Fatalf("waiting must honor cancellation: %v", err)
 	}
 }
+
+func TestMicrosandboxCloudPoolAdmissionOnlyReadyInScope(t *testing.T) {
+	e, s := retryEngine(t)
+	e.ConfigureExecution("msb-pool-inst", "host", time.Minute, false)
+	projectID := "msb-pool-proj"
+	if err := s.PutProject(domain.Project{ID: projectID, Key: "MSBPP", Name: "p", OwnerID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	const label = "msb-ready-pool"
+	e.ConfigureCloudRunnerPool(CloudRunnerPool{Label: label, Projects: []string{projectID}, Required: true})
+	mkPoolNode := func(id string) domain.Runner {
+		r := domain.Runner{ID: id, Name: id, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+			Status: domain.RunnerStatusOnline, Labels: []string{label}, NativeSandboxAvailable: false}
+		if err := s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	pA := mkPoolNode("msb-pool-node-a") // in pool, unready
+	pB := mkPoolNode("msb-pool-node-b") // in pool, ready
+	outC := domain.Runner{ID: "msb-pool-outside", Name: "outside", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+		Status: domain.RunnerStatusOnline, Labels: []string{"other-pool"}}
+	if err := s.RegisterRunner(outC, false); err != nil {
+		t.Fatal(err)
+	}
+	setRunnerMSBReadiness(t, s, pA.ID, "unready")
+	setRunnerMSBReadiness(t, s, pB.ID, "ready")
+	setRunnerMSBReadiness(t, s, outC.ID, "ready")
+
+	msb := putMicrosandboxAsset(t, s, "msb-pool-start-box", projectID, false, "JDK 21")
+	wf := domain.WorkflowDefinition{ID: "msb-pool-start-wf", Name: "MSB pool wf", ProjectID: projectID, Version: 1, Status: "published",
+		AutoSelectSandbox: false, SandboxProfileID: msb.ID, Nodes: []domain.WorkflowNode{{ID: "n1", Name: "Run", Type: "script", Script: "true"}}}
+	if err := s.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetProjectRunnerPreference(1, projectID, "", domain.RunnerSelectionModePlatform); err != nil {
+		t.Fatal(err)
+	}
+	limitBefore := s.PlatformRunnerRunLimit()
+
+	// AC-16 pool start with A unready B ready -> only B can serve, never out-of-pool C.
+	run, err := e.StartWithRepositoriesContext(wf.ID, "pool start", nil, domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1})
+	if err != nil || run.ExecutionContext.ExecutionRunnerID != pB.ID {
+		t.Fatalf("AC-16 initial pool target should be ready pool node B: runner=%q err=%v", run.ExecutionContext.ExecutionRunnerID, err)
+	}
+	if s.PlatformRunnerRunLimit() != limitBefore {
+		t.Fatal("AC-16 platform pool limit changed")
+	}
+
+	// bindPoolRunner with unready A and no previous binding picks B.
+	poolRun := run
+	poolRun.ExecutionContext.ExecutionRunnerID = ""
+	poolRun.ExecutionContext.ExecutionPool = domain.ExecutionModeCloud
+	bound, err := e.bindPoolRunner(t.Context(), poolRun, "n1")
+	if err != nil || bound.ExecutionContext.ExecutionRunnerID != pB.ID {
+		t.Fatalf("AC-16 bindPoolRunner must bind ready pool node B: runner=%q err=%v", bound.ExecutionContext.ExecutionRunnerID, err)
+	}
+
+	// B becomes unready while A unready -> bindPoolRunner does NOT bind to unready A/B (short timeout ctx cancels quickly).
+	setRunnerMSBReadiness(t, s, pB.ID, "unready")
+	oldWait := poolBindWait
+	poolBindWait = 50 * time.Millisecond
+	t.Cleanup(func() { poolBindWait = oldWait })
+	setRunnerMSBReadiness(t, s, pA.ID, "unready")
+	bindRow := domain.Run{ID: "run-msb-pool-bind-unready", Status: "waiting",
+		ExecutionContext: domain.TelemetryContext{ProjectID: projectID, ExecutionMode: domain.ExecutionModeCloud, ExecutionPool: domain.ExecutionModeCloud},
+		WorkflowSnapshot: domain.WorkflowDefinition{AutoSelectSandbox: false, SandboxProfileID: msb.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb}},
+		Nodes:            map[string]*domain.NodeRun{"n1": {NodeID: "n1", Status: "pending"}}}
+	if err := s.PutRun(bindRow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.bindPoolRunner(t.Context(), bindRow, "n1"); err == nil {
+		t.Fatal("expected bindPoolRunner error when no MSB-ready pool node exists")
+	}
+
+	// Previous bound node A is online but unready without progress -> rebind to ready B.
+	setRunnerMSBReadiness(t, s, pB.ID, "ready")
+	bindRow2 := bindRow
+	bindRow2.ID = "run-msb-pool-rebind"
+	bindRow2.ExecutionContext.ExecutionRunnerID = pA.ID
+	if err := s.PutRun(bindRow2); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := e.bindPoolRunner(t.Context(), bindRow2, "n1")
+	if err != nil || rebound.ExecutionContext.ExecutionRunnerID != pB.ID {
+		t.Fatalf("previous unready pool node A without progress must rebind to ready B: runner=%q err=%v", rebound.ExecutionContext.ExecutionRunnerID, err)
+	}
+
+	// First-start rejection when whole pool unready (no new run).
+	setRunnerMSBReadiness(t, s, pB.ID, "unready")
+	runsBefore := len(s.Runs())
+	if _, err := e.StartWithRepositoriesContext(wf.ID, "pool all unready", nil, domain.TelemetryContext{ProjectID: projectID, ResponsibleUserID: 1}); err == nil {
+		t.Fatal("AC-16/AC-23 expected rejection when pool has no MSB-ready node")
+	}
+	if len(s.Runs()) != runsBefore {
+		t.Fatal("pool start without ready node created a run")
+	}
+}

@@ -622,6 +622,9 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	if err := e.validateExecutionReconnect(r, nodeID); err != nil {
 		return err
 	}
+	if err := e.checkMicrosandboxRetryAdmission(r); err != nil {
+		return err
+	}
 	deferRestore := e.ShouldDeferRestoreUntilAdmitted(r)
 	if cleaned && !deferRestore {
 		if err := e.restoreCheckpointBeforeExecution(ctx, r); err != nil {

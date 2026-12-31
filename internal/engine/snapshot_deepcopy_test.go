@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/repo"
@@ -42,6 +43,18 @@ func TestSandboxSnapshotsDeepCopyAndThawAcrossDrivers(t *testing.T) {
 		},
 	}
 
+	// FR-006 AC-01/AC-06：Microsandbox 新建/启动需绑定一台当前周期有效就绪的执行机器。
+	readyRunner := domain.Runner{ID: "snap-msb-ready-runner", Name: "snap msb", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline}
+	if err := s.RegisterRunner(readyRunner, false); err != nil {
+		t.Fatal(err)
+	}
+	gotRunner, _ := s.Runner(readyRunner.ID)
+	now := time.Now().UTC()
+	dok := true
+	if err := s.ApplyRunnerMicrosandboxReport(readyRunner.ID, domain.MicrosandboxReport{OnlineSeq: gotRunner.OnlineSeq, DoctorReady: &dok, DockerReady: &dok, CheckedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, p := range profiles {
 		p := p
 		t.Run(p.Driver, func(t *testing.T) {
@@ -49,8 +62,12 @@ func TestSandboxSnapshotsDeepCopyAndThawAcrossDrivers(t *testing.T) {
 			if err := s.PutSandbox(src); err != nil {
 				t.Fatal(err)
 			}
+			actor := domain.TelemetryContext{ProjectID: projectID}
+			if src.Driver == domain.SandboxDriverMicrosandbox {
+				actor = domain.TelemetryContext{ProjectID: projectID, ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: readyRunner.ID, ExecutionPinned: true}
+			}
 			// Conversation workspace freeze.
-			ws, err := e.StartConversationWorkspace("freeze", domain.TelemetryContext{ProjectID: projectID}, src.ID)
+			ws, err := e.StartConversationWorkspace("freeze", actor, src.ID)
 			if err != nil {
 				t.Fatalf("StartConversationWorkspace: %v", err)
 			}
@@ -62,7 +79,7 @@ func TestSandboxSnapshotsDeepCopyAndThawAcrossDrivers(t *testing.T) {
 			if err := s.PutWorkflow(wf); err != nil {
 				t.Fatal(err)
 			}
-			loopRun, err := e.StartWithExecutionContext(wf.ID, "run", domain.RepositoryContext{}, domain.TelemetryContext{ProjectID: projectID})
+			loopRun, err := e.StartWithExecutionContext(wf.ID, "run", domain.RepositoryContext{}, actor)
 			if err != nil {
 				t.Fatalf("LOOP start: %v", err)
 			}
@@ -240,10 +257,17 @@ func TestMicrosandboxWorkspaceOnRunnerNotFilteredByNativeSupport(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := domain.Runner{
-		ID: "pin-runner", OS: "linux", RunnerVersion: domain.RunnerVersionConversationWorkspace,
-		NativeSandboxAvailable: false,
+		ID: "pin-runner", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0",
+		Status: domain.RunnerStatusOnline, NativeSandboxAvailable: false,
 	}
-	if err := s.PutRunner(runner); err != nil {
+	if err := s.RegisterRunner(runner, false); err != nil {
+		t.Fatal(err)
+	}
+	// FR-006 AC-01：非 native 过滤场景在绑定机当前周期 Microsandbox 就绪前提下验证。
+	gotPin, _ := s.Runner(runner.ID)
+	nowPin := time.Now().UTC()
+	okPin := true
+	if err := s.ApplyRunnerMicrosandboxReport(runner.ID, domain.MicrosandboxReport{OnlineSeq: gotPin.OnlineSeq, DoctorReady: &okPin, DockerReady: &okPin, CheckedAt: &nowPin}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = e.StartConversationWorkspace("open microsandbox", domain.TelemetryContext{

@@ -126,7 +126,7 @@ func (e *Engine) planAutoAssignCandidate(candidate *autoAssignCandidate, wf doma
 func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) bool {
 	if driver == domain.SandboxDriverMicrosandbox {
 		// 通用在线、仓库、凭据与执行器条件已在候选收集和 planAutoAssignCandidate 中校验；
-		// Microsandbox 机器兼容与就绪准入交 FR-006，不在选型/预检/排队可达性里按 native 过滤。
+		// Microsandbox 就绪准入在沙箱选定后的 FR-006 落点执行，不在选型通用候选里按 native 或就绪过滤。
 		return true
 	}
 	if c.runner.ID == "" {
@@ -139,14 +139,7 @@ func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) 
 	return driver == domain.SandboxDriverDocker || c.runner.SupportsNativeSandbox(driver)
 }
 
-func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefinition, ec domain.TelemetryContext, repositories []domain.RepositoryContext, input string, preflight bool) ([]autoAssignCandidate, domain.SandboxProfile, string, error) {
-	var profile domain.SandboxProfile
-	if !wf.AutoSelectSandbox {
-		var ok bool
-		if profile, ok = e.repo.WorkflowSandbox(wf.SandboxProfileID); !ok {
-			return nil, profile, "", fmt.Errorf("sandbox profile %q not found", wf.SandboxProfileID)
-		}
-	}
+func (e *Engine) generalAutoAssignCandidates(wf domain.WorkflowDefinition, ec domain.TelemetryContext, repositories []domain.RepositoryContext) ([]autoAssignCandidate, error) {
 	var candidates []autoAssignCandidate
 	var incompatible error
 	for _, candidate := range e.autoAssignCandidates(ec, false) {
@@ -160,9 +153,24 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 	}
 	if len(candidates) == 0 {
 		if incompatible != nil {
-			return nil, profile, "", fmt.Errorf("没有在线执行机器可运行此 LOOP：%w", incompatible)
+			return nil, fmt.Errorf("没有在线执行机器可运行此 LOOP：%w", incompatible)
 		}
-		return nil, profile, "", fmt.Errorf("项目暂无可用的在线执行机器，请启动平台执行机器或共享一台在线机器")
+		return nil, fmt.Errorf("项目暂无可用的在线执行机器，请启动平台执行机器或共享一台在线机器")
+	}
+	return candidates, nil
+}
+
+func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefinition, ec domain.TelemetryContext, repositories []domain.RepositoryContext, input string, preflight bool) ([]autoAssignCandidate, domain.SandboxProfile, string, error) {
+	var profile domain.SandboxProfile
+	if !wf.AutoSelectSandbox {
+		var ok bool
+		if profile, ok = e.repo.WorkflowSandbox(wf.SandboxProfileID); !ok {
+			return nil, profile, "", fmt.Errorf("sandbox profile %q not found", wf.SandboxProfileID)
+		}
+	}
+	candidates, err := e.generalAutoAssignCandidates(wf, ec, repositories)
+	if err != nil {
+		return nil, profile, "", err
 	}
 	if !preflight {
 		if err := e.assignSOPWorkBranches(ctx, ec, repositories, input, time.Now().UTC(), candidates); err != nil {
@@ -273,17 +281,30 @@ func (e *Engine) autoAssignPlan(run domain.Run, target string, runner *domain.Ru
 	}
 	for _, candidate := range candidates {
 		if candidate.bucket() == target && e.planAutoAssignCandidate(&candidate, wf, ec, run.RepositoryContexts()) == nil &&
-			e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) {
+			e.candidateSupportsSandbox(candidate, wf.SandboxSnapshot.Profile.Driver) &&
+			e.candidateSandboxTargetReady(candidate, wf.SandboxSnapshot.Profile.Driver) {
 			return repo.AutoAssignPlan{ExecutionContext: candidate.bind(ec), ExecutorDefaults: candidate.executorDefaults, EventMessage: message}, true
 		}
 	}
 	return repo.AutoAssignPlan{}, false
 }
 
+// candidateSandboxTargetReady adds Microsandbox readiness to out-queue target
+// filtering while keeping Docker and Native behavior unchanged.
+func (e *Engine) candidateSandboxTargetReady(c autoAssignCandidate, driver string) bool {
+	if driver != domain.SandboxDriverMicrosandbox {
+		return true
+	}
+	return c.runner.ID != "" && microsandboxRunnerAdmissionAllowed(c.runner)
+}
+
 func (e *Engine) checkAutoRunReachable(run domain.Run, now time.Time) string {
 	wf, ec := run.WorkflowSnapshot, run.ExecutionContext
 	if wf.SandboxSnapshot == nil {
 		return "自动分配缺少已选沙箱，请重新启动 LOOP"
+	}
+	if wf.SandboxSnapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+		return e.checkMicrosandboxAutoRunReachable(run, now)
 	}
 	offline := false
 	graceStart := run.QueueEnteredAt
@@ -344,7 +365,75 @@ func (e *Engine) autoAssignEvaluator() *repo.AutoAssignEvaluator {
 	return &repo.AutoAssignEvaluator{
 		EvaluateAutoRun:       e.autoAssignPlan,
 		CheckAutoRunReachable: e.checkAutoRunReachable,
+		CheckFixedRunReady:    e.checkFixedRunSandboxReady,
 		OnAutoRunFailed:       e.publish,
+	}
+}
+
+// checkMicrosandboxAutoRunReachable classifies candidates for a queued project-auto
+// Microsandbox run: online+ready (reachable regardless of capacity), offline
+// (2-minute grace from last offline transition), online+unready (neither).
+func (e *Engine) checkMicrosandboxAutoRunReachable(run domain.Run, now time.Time) string {
+	wf, ec := run.WorkflowSnapshot, run.ExecutionContext
+	generalCount := 0
+	readyOnline := false
+	var offline []autoAssignCandidate
+	for _, c := range e.autoAssignCandidates(ec, true) {
+		if e.planAutoAssignCandidate(&c, wf, ec, run.RepositoryContexts()) != nil {
+			continue
+		}
+		generalCount++
+		// c.runner carries persisted Status from autoAssignCandidates view.Runner.
+		online := c.runner.ID != "" && c.runner.Status == domain.RunnerStatusOnline
+		if online && microsandboxRunnerAdmissionAllowed(c.runner) {
+			readyOnline = true
+			break
+		}
+		if !online && c.runner.ID != "" {
+			offline = append(offline, c)
+		}
+		// Online but Microsandbox-unready runners are intentionally neither ready nor offline.
+	}
+	if readyOnline {
+		return ""
+	}
+	if len(offline) == 0 {
+		if generalCount == 0 {
+			return "项目已无兼容的执行机器，请检查机器共享、沙箱和执行器凭据后重试"
+		}
+		return "项目候选执行机器当前均在线但均未通过 Microsandbox 就绪检查，请检查 msb doctor、Docker 服务或当前用户访问权限后重试"
+	}
+	graceStart := run.QueueEnteredAt
+	for _, c := range offline {
+		if since := runnerOfflineSince(c.runner); since.After(graceStart) {
+			graceStart = since
+		}
+	}
+	if now.Sub(graceStart) <= autoAssignOfflineGrace {
+		return ""
+	}
+	return "最后就绪的 Microsandbox 执行机器离线超过 2 分钟且仍无就绪机器恢复，请恢复执行机器 Microsandbox 检查后重试"
+}
+
+// checkFixedRunSandboxReady rechecks a fixed-queue Microsandbox run's original
+// machine when a slot is about to be granted (called by repo outside its tx).
+func (e *Engine) checkFixedRunSandboxReady(run domain.Run) string {
+	snapshot := run.WorkflowSnapshot.SandboxSnapshot
+	if snapshot == nil || snapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		return ""
+	}
+	if run.IsWorkspace() || run.Kind == domain.RunKindWorkspace {
+		return ""
+	}
+	ec := run.ExecutionContext
+	if ec.ParentRunID != "" || ec.ExecutionPool == domain.ExecutionPoolProjectAuto || isPoolRun(run) {
+		// Child runs share parent env, elastic runs use plans, pool runs re-pick a ready pool node.
+		return ""
+	}
+	if _, verdict := e.checkMicrosandboxRunnerAdmission(ec.ExecutionRunnerID); verdict.allowed {
+		return ""
+	} else {
+		return verdict.reason
 	}
 }
 

@@ -931,3 +931,155 @@ func checkConversationWorkspaces(t *testing.T, s *Store, project, prefix string)
 	}
 	return ids
 }
+
+func TestFixedMicrosandboxPromotionRecheckFailureFreesQueueTurn(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.PutRunner(domain.Runner{ID: "fixed-msb-r", Name: "fixed", OwnerUserID: 5, Status: domain.RunnerStatusOnline, RunLimit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRunnerRunLimit("fixed-msb-r", 1); err != nil {
+		t.Fatal(err)
+	}
+	msbSpec := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "msb-fix", Driver: domain.SandboxDriverMicrosandbox}}
+	dockerSpec := &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "docker-fix", Driver: domain.SandboxDriverDocker}}
+
+	occ := domain.Run{ID: "fixed-occ", Status: "running", CreatedAt: time.Now().UTC(), ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: "fixed-msb-r"}}
+	if err := s.PutRun(occ); err != nil {
+		t.Fatal(err)
+	}
+	q1 := domain.Run{ID: "fixed-msb-q1", Status: "running", CreatedAt: time.Now().UTC(),
+		ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: "fixed-msb-r"},
+		WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: msbSpec}}
+	q2 := domain.Run{ID: "fixed-docker-q2", Status: "running", CreatedAt: time.Now().UTC().Add(time.Millisecond),
+		ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: "fixed-msb-r"},
+		WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: dockerSpec}}
+	if err := s.PutRun(q1); err != nil {
+		t.Fatal(err)
+	}
+	q1Created := q1.CreatedAt.Add(2 * time.Millisecond)
+	q2.CreatedAt = q1Created.Add(time.Millisecond)
+	if err := s.PutRun(q2); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure distinct queue_entered_at FIFO order.
+	s.DB.Table("runs").Where("id = ?", q1.ID).Update("queue_entered_at", q1Created)
+	s.DB.Table("runs").Where("id = ?", q2.ID).Update("queue_entered_at", q1Created.Add(time.Millisecond))
+	q1Stored, _ := s.RunState(q1.ID)
+	if q1Stored.Status != "queued" {
+		t.Fatalf("expected q1 queued, got %s", q1Stored.Status)
+	}
+
+	var notified []string
+	var mu sync.Mutex
+	eval := &AutoAssignEvaluator{
+		CheckFixedRunReady: func(run domain.Run) string {
+			if run.ID == "fixed-msb-q1" {
+				return "原机 Microsandbox 未就绪，出队拦截"
+			}
+			return ""
+		},
+		OnAutoRunFailed: func(id string) {
+			mu.Lock()
+			notified = append(notified, id)
+			mu.Unlock()
+		},
+	}
+
+	// Bucket still full: fixed row must NOT be failed before its turn.
+	if _, err := s.PromoteQueuedRunsWithAuto(eval); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.RunState(q1.ID); got.Status != "queued" {
+		t.Fatalf("AC-21 fixed run failed before slot became available: status=%s", got.Status)
+	}
+
+	// Release occupier: q1 fails without slot occupancy, q2 (docker) immediately takes the slot in same pass.
+	occGot, _ := s.RunState("fixed-occ")
+	occGot.Status = "succeeded"
+	if err := s.PutRun(occGot); err != nil {
+		t.Fatal(err)
+	}
+	promoted, err := s.PromoteQueuedRunsWithAuto(eval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(promoted, "fixed-docker-q2") {
+		t.Fatalf("q2 after failed fixed q1 should still be promoted in same pass: %v", promoted)
+	}
+	gotQ1, _ := s.RunState(q1.ID)
+	if gotQ1.Status != "failed" || gotQ1.AdmissionState != "unstarted" {
+		t.Fatalf("AC-21 q1 expected failed/unstarted, got %s/%s", gotQ1.Status, gotQ1.AdmissionState)
+	}
+	if gotQ1.ExecutionContext.ExecutionRunnerID != "fixed-msb-r" {
+		t.Fatalf("AC-21 fixed failure must not switch machine: %s", gotQ1.ExecutionContext.ExecutionRunnerID)
+	}
+	hasReason := false
+	for _, ev := range gotQ1.Events {
+		if ev.Type == domain.RunEventFailed && strings.Contains(ev.Message, "Microsandbox 未就绪") {
+			hasReason = true
+		}
+	}
+	if !hasReason {
+		t.Fatalf("expected failure reason event on q1: %+v", gotQ1.Events)
+	}
+	mu.Lock()
+	nCount := 0
+	for _, id := range notified {
+		if id == q1.ID {
+			nCount++
+		}
+	}
+	mu.Unlock()
+	if nCount != 1 {
+		t.Fatalf("OnAutoRunFailed called %d times for q1", nCount)
+	}
+	loads, _ := s.LoadSnapshots([]string{"fixed-msb-r"})
+	if loads["runner:fixed-msb-r"].OccupiedRuns != 1 {
+		t.Fatalf("failed q1 must not occupy a slot; occupied=%d", loads["runner:fixed-msb-r"].OccupiedRuns)
+	}
+}
+
+func TestFixedPromotionCancelConcurrencyDoesNotDoubleStart(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.PutRunner(domain.Runner{ID: "cas-runner", Name: "cas", OwnerUserID: 5, Status: domain.RunnerStatusOnline}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRunnerRunLimit("cas-runner", 1); err != nil {
+		t.Fatal(err)
+	}
+	eval := &AutoAssignEvaluator{CheckFixedRunReady: func(domain.Run) string { return "unready" }}
+	for i := 0; i < 12; i++ {
+		occID := fmt.Sprintf("cas-occ-%d", i)
+		qID := fmt.Sprintf("cas-q-%d", i)
+		s.PutRun(domain.Run{ID: occID, Status: "running", CreatedAt: time.Now().UTC(), ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: "cas-runner"}})
+		s.PutRun(domain.Run{ID: qID, Status: "running", CreatedAt: time.Now().UTC(), ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: "cas-runner"}})
+		if _, err := s.PromoteQueuedRunsWithAuto(eval); err != nil {
+			t.Fatal(err)
+		}
+		occ, _ := s.RunState(occID)
+		occ.Status = "succeeded"
+		s.PutRun(occ)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = s.CancelQueuedRun(qID) }()
+		go func() { defer wg.Done(); _, _ = s.PromoteQueuedRunsWithAuto(eval) }()
+		wg.Wait()
+		got, _ := s.RunState(qID)
+		// Either failed by recheck or cancelled by user; never running/held for a recheck-failing MSB row.
+		if got.Status != "failed" && got.Status != "cancelled" {
+			t.Fatalf("iteration %d unexpected status %s", i, got.Status)
+		}
+		loads, _ := s.LoadSnapshots([]string{"cas-runner"})
+		if loads["runner:cas-runner"].OccupiedRuns != 0 {
+			t.Fatalf("iteration %d failed/cancelled run must not hold slot: %+v", i, loads)
+		}
+	}
+}

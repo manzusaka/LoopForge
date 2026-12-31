@@ -264,6 +264,15 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 			return domain.Run{}, err
 		}
 	}
+	if profile.Driver == domain.SandboxDriverMicrosandbox && executionContext.ParentRunID == "" {
+		readyCandidates, err := e.admitMicrosandboxRunStart(wf, repositories, &executionContext, autoAssign)
+		if err != nil {
+			return domain.Run{}, err
+		}
+		if autoAssign {
+			candidates = readyCandidates
+		}
+	}
 	now := time.Now().UTC()
 	id := fmt.Sprintf("run-%d", now.UnixNano())
 	var firstRepository domain.RepositoryContext
@@ -393,4 +402,75 @@ func (e *Engine) executes() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.executeRuns && !e.draining
+}
+
+// admitMicrosandboxRunStart runs after sandbox selection and the original
+// asset/permission/credential/executor checks, before any run row is written
+// or queued. It never re-selects or downgrades the sandbox, and never checks
+// Microsandbox readiness for nested child runs reusing a parent environment.
+func (e *Engine) admitMicrosandboxRunStart(wf domain.WorkflowDefinition, repositories []domain.RepositoryContext, ec *domain.TelemetryContext, autoAssign bool) ([]autoAssignCandidate, error) {
+	if autoAssign {
+		// Use the un-deduplicated general authorized candidate list: prepareAutoAssign
+		// collapses shared=false platform nodes into one random representative for a
+		// single platform bucket, which must not hide other MSB-ready pool nodes (AC-16).
+		general, err := e.generalAutoAssignCandidates(wf, *ec, repositories)
+		if err != nil {
+			return nil, apperr.New(apperr.Conflict, "当前允许范围内没有可用的在线执行机器启动 Microsandbox LOOP")
+		}
+		var ready []autoAssignCandidate
+		platformAdded := false
+		for _, c := range general {
+			// Candidates were collected before optional model selection; re-read
+			// live runner epoch/report so AC-24 state changes are seen at admission.
+			if c.runner.ID == "" {
+				continue
+			}
+			fresh, ok := e.repo.Runner(c.runner.ID)
+			if !ok || !microsandboxRunnerAdmissionAllowed(fresh) {
+				continue
+			}
+			// Collapse multiple ready platform-bucket candidates to one representative
+			// only AFTER Microsandbox readiness filtering, preserving platform bucket semantics.
+			if !c.shared {
+				if platformAdded {
+					continue
+				}
+				platformAdded = true
+			}
+			c.runner = fresh
+			ready = append(ready, c)
+		}
+		if len(ready) == 0 {
+			return nil, apperr.New(apperr.Conflict, "当前允许范围内没有 Microsandbox 就绪的执行机器，无法启动 Microsandbox LOOP；请确认目标机器在线、Runner 版本不低于 "+domain.RunnerVersionMicrosandbox+"、已完成本次上线周期检查并通过 msb doctor 与 Docker 检查")
+		}
+		return ready, nil
+	}
+	if ec.ExecutionPool == domain.ExecutionModeCloud && !ec.ExecutionPinned && !ec.WorkflowRunnerPinned {
+		// Platform machine pool: allocate and initially target only pool nodes
+		// within the pool's label and project scope that pass Microsandbox admission.
+		readyPool := e.readyMicrosandboxPoolRunners(ec.ProjectID)
+		if len(readyPool) == 0 {
+			return nil, apperr.New(apperr.Conflict, "平台执行机器池内暂无 Microsandbox 就绪的执行机器，请稍后重试")
+		}
+		pickOK := false
+		for _, r := range readyPool {
+			if r.ID == ec.ExecutionRunnerID {
+				pickOK = true
+				break
+			}
+		}
+		if !pickOK {
+			ec.ExecutionRunnerID = readyPool[0].ID
+		}
+		ec.ExecutionMode = domain.ExecutionModeRunner
+		ec.RunnerWorkspaceLayout = domain.RunnerWorkspaceLayoutShared
+		return nil, nil
+	}
+	// Fixed runner A (manual, workflow/issue binding, session binding, borrowed
+	// workspace): check only A, never switch to ready B and never queue on A when A is unready.
+	_, verdict := e.checkMicrosandboxRunnerAdmission(ec.ExecutionRunnerID)
+	if !verdict.allowed {
+		return nil, apperr.New(apperr.Conflict, verdict.reason)
+	}
+	return nil, nil
 }

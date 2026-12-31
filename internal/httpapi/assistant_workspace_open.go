@@ -507,6 +507,26 @@ func (h *agentToolGateway) bindConversationWorkspace(ctx context.Context, s *Age
 			}
 		}
 		if !reuse {
+			// FR-006 AC-06/AC-23: verify Microsandbox admission on the bound machine
+			// before creating any run row or touching the current binding. Only
+			// machine readiness is checked here, never LOOP RunLimit/slots (AC-07).
+			sandbox, resolveErr := h.repo.ResolveConversationSandbox(s.ProjectID, wanted)
+			if resolveErr != nil {
+				return binding, resolveErr
+			}
+			if sandbox.Driver == domain.SandboxDriverMicrosandbox {
+				if h.engine == nil {
+					return binding, fmt.Errorf("执行引擎不可用")
+				}
+				runnerID := conv.Execution().RunnerID
+				detailAllowed := false
+				if r, ok := h.repo.Runner(runnerID); ok {
+					detailAllowed = h.repo.CanUseConversationRunner(r, s.ProjectID, s.UserID)
+				}
+				if err := h.engine.CheckMicrosandboxRunnerStart(s.ProjectID, s.UserID, runnerID, detailAllowed); err != nil {
+					return binding, err
+				}
+			}
 			run, err := h.startConversationWorkspace(s, conv, wanted)
 			if err != nil {
 				return binding, err
@@ -528,6 +548,35 @@ func (h *agentToolGateway) bindConversationWorkspace(ctx context.Context, s *Age
 	}
 	if snapshot := binding.Run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil && !domain.ConversationSandboxDriver(snapshot.Profile.Driver) {
 		return binding, fmt.Errorf("对话工作区只支持 Microsandbox、Docker 或系统轻量隔离沙箱（工作区 %s 使用的是 %s）", binding.Run.ID, snapshot.Profile.Driver)
+	}
+	// FR-006 AC-08/AC-09: running Microsandbox instances are reused directly
+	// without recheck; stopped/reclaimed targets or borrowed LOOP workspaces that
+	// need restart/restore are rechecked on their original machine before saving
+	// the old workspace checkpoint or writing the new session binding.
+	driver := ""
+	if snapshot := binding.Run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil {
+		driver = snapshot.Profile.Driver
+	} else if profile, ok := h.repo.WorkflowSandbox(binding.Run.WorkflowSnapshot.SandboxProfileID); ok {
+		driver = profile.Driver
+	}
+	if driver == domain.SandboxDriverMicrosandbox {
+		run := binding.Run
+		reusableLive := run.WorkspaceCleanedAt.IsZero() && !run.CancelRequested &&
+			((run.IsWorkspace() && run.LiveWorkspace()) ||
+				(!run.IsWorkspace() && run.Status != "queued" && !sopStopped(run)))
+		if !reusableLive {
+			if h.engine == nil {
+				return binding, fmt.Errorf("执行引擎不可用")
+			}
+			runnerID := h.workspaceExecutionRunner(run)
+			detailAllowed := false
+			if r, ok := h.repo.Runner(runnerID); ok {
+				detailAllowed = h.repo.CanUseConversationRunner(r, s.ProjectID, s.UserID)
+			}
+			if err := h.engine.CheckMicrosandboxRunnerStart(s.ProjectID, s.UserID, runnerID, detailAllowed); err != nil {
+				return binding, err
+			}
+		}
 	}
 	if binding.Run.ID == s.workspaceRunID {
 		binding.Reused = true

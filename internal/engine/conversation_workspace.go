@@ -311,6 +311,11 @@ func (e *Engine) ensureConversationWorkspace(ctx context.Context, id, token stri
 	} else if runner != "" && run.WorkspaceCleanedAt.IsZero() {
 		return nil
 	}
+	// FR-006 AC-09/AC-08: only rebuild/restore paths reaching here recheck; the
+	// uncleaned early-returns above keep per-turn live reuse free of rechecks.
+	if err := e.admitMicrosandboxWorkspaceRebuild(run); err != nil {
+		return err
+	}
 	var err error
 	if runner != "" {
 		if err := e.cancelQueuedRunnerWorkspaceCleanup(ctx, id); err != nil {
@@ -574,6 +579,9 @@ func (e *Engine) restoreCheckpointBeforeExecution(ctx context.Context, run domai
 			return repo.ErrWorkspaceInUse
 		}
 		if !run.WorkspaceCleanedAt.IsZero() && e.defaultExecutionRunner(run) != "" {
+			if err := e.admitMicrosandboxWorkspaceRebuild(run); err != nil {
+				return err
+			}
 			return e.cancelQueuedRunnerWorkspaceCleanup(ctx, run.ID)
 		}
 		return nil
@@ -724,4 +732,28 @@ func (e *Engine) beginWorkspaceUseAfterCleanup(ctx context.Context, id string) (
 		}
 	}
 	return "", err
+}
+
+// admitMicrosandboxWorkspaceRebuild rechecks the original runner before a
+// cleaned/missing Microsandbox workspace is rebuilt or restored from snapshot.
+func (e *Engine) admitMicrosandboxWorkspaceRebuild(run domain.Run) error {
+	driver := ""
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil {
+		driver = snapshot.Profile.Driver
+	} else if id := run.WorkflowSnapshot.SandboxProfileID; id != "" {
+		if profile, ok := e.repo.WorkflowSandbox(id); ok {
+			driver = profile.Driver
+		}
+	}
+	if driver != domain.SandboxDriverMicrosandbox {
+		return nil
+	}
+	projectID := run.ExecutionContext.ProjectID
+	userID := run.ExecutionContext.ResponsibleUserID
+	runnerID := e.defaultExecutionRunner(run)
+	detailAllowed := false
+	if r, ok := e.repo.Runner(runnerID); ok {
+		detailAllowed = e.canViewRunnerDiagnostics(r, projectID, userID, true)
+	}
+	return e.CheckMicrosandboxRunnerStart(projectID, userID, runnerID, detailAllowed)
 }

@@ -105,7 +105,7 @@ func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *test
 	h.engine.ConfigureExecution("conv-msb-test", "conv-host", time.Minute, false)
 	gw := agentToolGateway{deps: h.deps}
 
-	runner := domain.Runner{ID: "conv-msb-runner", Name: "Conv runner", OS: "linux", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
+	runner := domain.Runner{ID: "conv-msb-runner", Name: "Conv runner", OS: "linux", Arch: "amd64", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", NativeSandboxAvailable: false}
 	if err := h.repo.PutRunner(runner); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +140,10 @@ func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *test
 		}
 	}
 
+	// FR-006 AC-01 跨层前提：本机无报告不启动 MSB，故原选择/快照成功断言在绑定机就绪且会话绑定该机时验证。
+	setChatExecutionRunner(t, h.repo, u.ID, s.ChatSessionID, runner.ID)
+	setConversationRunnerMSBState(t, h.repo, runner.ID, "ready")
+
 	// AC-01 explicit Agent choice of JDK 21 MSB.
 	boundExplicit, err := gw.bindConversationWorkspace(context.Background(), s, workspaceOpenChoice{SandboxID: msbJdk.ID})
 	if err != nil || !boundExplicit.Created || boundExplicit.Run.WorkflowSnapshot.SandboxProfileID != msbJdk.ID ||
@@ -148,13 +152,23 @@ func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *test
 		t.Fatalf("AC-01 explicit MSB bind failed: %+v err=%v", boundExplicit, err)
 	}
 
-	// AC-02: unready bound machine, MSB preference, Docker also available, no reusable workspace, Agent passes no ID.
+	// FR-006 AC-06/AC-23 更新跨层准入预期，FR-005 选型断言保留：绑定机未就绪且偏好为 MSB 时，新建环境拒绝且不降级到 Docker、不修改偏好；恢复就绪后按原偏好继续。
 	sDefault := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-default")
 	sDefault.ExecutionRunnerID = runner.ID
+	setChatExecutionRunner(t, h.repo, u.ID, sDefault.ChatSessionID, runner.ID)
+	setConversationRunnerMSBState(t, h.repo, runner.ID, "unready")
+	runsBeforeDefault := len(h.repo.Runs())
+	if _, unreadyErr := gw.bindConversationWorkspace(context.Background(), sDefault, workspaceOpenChoice{}); unreadyErr == nil {
+		t.Fatal("FR-006 AC-06 unready bound machine must reject MSB preference workspace open")
+	}
+	if len(h.repo.Runs()) != runsBeforeDefault {
+		t.Fatal("FR-006 AC-23 rejected default MSB open must not create Docker/other workspace runs")
+	}
+	setConversationRunnerMSBState(t, h.repo, runner.ID, "ready")
 	boundDefault, err := gw.bindConversationWorkspace(context.Background(), sDefault, workspaceOpenChoice{})
 	if err != nil || !boundDefault.Created || boundDefault.Run.WorkflowSnapshot.SandboxProfileID != preferred ||
 		boundDefault.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
-		t.Fatalf("AC-02 preference default did not pick Microsandbox: %+v err=%v (preferred=%s)", boundDefault.Run.WorkflowSnapshot, err, preferred)
+		t.Fatalf("AC-02 preference default did not pick Microsandbox after recovery: %+v err=%v (preferred=%s)", boundDefault.Run.WorkflowSnapshot, err, preferred)
 	}
 	if got := h.repo.AssistantPreferences(u.ID).WorkspaceDriver; got != domain.SandboxDriverMicrosandbox {
 		t.Fatalf("AC-02 preference mutated to %q", got)
@@ -172,12 +186,13 @@ func TestConversationMicrosandboxAutoSelectPreferenceDefaultAndToolchain(t *test
 		t.Fatalf("AC-05 preference changed after Docker toolchain choice: %q", got)
 	}
 
-	// AC-19: no preference, Agent proactively selects Microsandbox with machine unready.
+	// FR-006 AC-01/AC-06：Agent 主动选择 MSB 在绑定机当前周期就绪时继续（原 FR-005 AC-19 在无 ready 拦截下的未就绪建环境预期由 FR-006 AC-06 专项测试覆盖）。
 	if _, err := h.repo.PutAssistantPreferences(u.ID, domain.AssistantPreferences{WorkspaceDriver: ""}); err != nil {
 		t.Fatal(err)
 	}
 	sNoPref := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-chat-no-pref")
 	sNoPref.ExecutionRunnerID = runner.ID
+	setChatExecutionRunner(t, h.repo, u.ID, sNoPref.ChatSessionID, runner.ID)
 	boundNoPref, err := gw.bindConversationWorkspace(context.Background(), sNoPref, workspaceOpenChoice{SandboxID: msbGo.ID})
 	if err != nil || boundNoPref.Run.WorkflowSnapshot.SandboxProfileID != msbGo.ID ||
 		boundNoPref.Run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
@@ -307,6 +322,9 @@ func TestConversationMicrosandboxExplicitBindingAndFrozenReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// FR-006 AC-01 跨层前提：绑定机当前周期 Microsandbox 就绪时验证会话显式选择与冻结复用。
+	attachReadyMSBChatRunner(t, h.repo, u.ID, s.ChatSessionID)
+
 	// Session-level explicit binding (s.SandboxProfileID) overrides Docker preference.
 	s.SandboxProfileID = msb.ID
 	bound, err := gw.bindConversationWorkspace(context.Background(), s, workspaceOpenChoice{})
@@ -317,6 +335,7 @@ func TestConversationMicrosandboxExplicitBindingAndFrozenReuse(t *testing.T) {
 
 	// Agent choice explicit MSB also overrides Docker preference on a fresh session.
 	sAgent := msbAutoNewChat(t, h.repo, u, s.ProjectID, "msb-agent-explicit-chat")
+	attachReadyMSBChatRunner(t, h.repo, u.ID, sAgent.ChatSessionID)
 	boundAgent, err := gw.bindConversationWorkspace(context.Background(), sAgent, workspaceOpenChoice{SandboxID: msb.ID})
 	if err != nil || boundAgent.Run.WorkflowSnapshot.SandboxProfileID != msb.ID {
 		t.Fatalf("AC-12 Agent explicit MSB overridden by preference: %s err=%v", boundAgent.Run.WorkflowSnapshot.SandboxProfileID, err)
@@ -422,6 +441,7 @@ func TestAssistantTaskMicrosandboxUsesSaverIdentityAndScope(t *testing.T) {
 			// Session ProjectID and user mirror executeAssistantTask's req construction (ProjectID: task.ProjectID,
 			// AuthorID: user.ID). External LLM CLI is not invoked (see implementation report).
 			sess := msbAutoNewChat(t, fx.f.s, saverUser, due.Task.ProjectID, "sess-"+due.Task.ID)
+			attachReadyMSBChatRunner(t, fx.f.s, saverUser.ID, sess.ChatSessionID)
 			choices, preferred := gw.conversationSandboxChoices(sess)
 			if preferred == "" || conversationSandboxKind(choices[0]) != domain.SandboxDriverMicrosandbox {
 				t.Fatalf("task did not inherit saver microsandbox preference: preferred=%q", preferred)
@@ -576,8 +596,9 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 	runsBefore := len(fx.f.s.Runs())
 	preAuto := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/runs/preflight",
 		map[string]any{"workflowId": autoWF.ID, "projectId": selProj1, "repositoryId": repoPrefMSB.ID}, http.StatusOK)
-	if preAuto.Blocker != "" || preAuto.Sandbox != fx.msbB.Name || modelCalls != callsBeforePref || len(fx.f.s.Runs()) != runsBefore {
-		t.Fatalf("AC-13 unready MSB preflight blocked or called model: blocker=%q callsDelta=%d runsDelta=%d", preAuto.Blocker, modelCalls-callsBeforePref, len(fx.f.s.Runs())-runsBefore)
+	// FR-006 AC-10 更新跨层准入预期，FR-005 选型断言保留：首选 MSB 未就绪预检阻塞但 Sandbox 仍指向 MSB、模型调用 0、run 数不变。
+	if preAuto.Blocker == "" || preAuto.Sandbox != fx.msbB.Name || modelCalls != callsBeforePref || len(fx.f.s.Runs()) != runsBefore {
+		t.Fatalf("FR-006 AC-10 unready MSB preferred preflight must block with MSB and no model/run: blocker=%q sandbox=%q callsDelta=%d runsDelta=%d", preAuto.Blocker, preAuto.Sandbox, modelCalls-callsBeforePref, len(fx.f.s.Runs())-runsBefore)
 	}
 
 	// Preflight invalid preferred -> HTTP 200 with Blocker, model not called.
@@ -637,9 +658,13 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 	runsBeforeIssuePre := len(fx.f.s.Runs())
 	callsBeforeIssuePre := modelCalls
 	issuePre := requestJSONAuthed[engine.SOPRunPreflight](t, fx.f.h, fx.owner, http.MethodPost, "/api/issues/"+issuePrefMSB.ID+"/dispatch-preflight", map[string]any{}, http.StatusOK)
-	if issuePre.Blocker != "" || issuePre.Sandbox != fx.msbB.Name || modelCalls != callsBeforeIssuePre || len(fx.f.s.Runs()) != runsBeforeIssuePre {
-		t.Fatalf("AC-13 dispatch-preflight must select unready MSB with no model call/run: sandbox=%q blocker=%q callsDelta=%d", issuePre.Sandbox, issuePre.Blocker, modelCalls-callsBeforeIssuePre)
+	// FR-006 AC-10 更新跨层准入预期，FR-005 选型断言保留：派发预检首选 MSB 未就绪阻塞，仍解析出 MSB 且不调用模型/建 run。
+	if issuePre.Blocker == "" || issuePre.Sandbox != fx.msbB.Name || modelCalls != callsBeforeIssuePre || len(fx.f.s.Runs()) != runsBeforeIssuePre {
+		t.Fatalf("FR-006 AC-10 dispatch-preflight must block unready MSB while keeping MSB with no model/run: sandbox=%q blocker=%q callsDelta=%d", issuePre.Sandbox, issuePre.Blocker, modelCalls-callsBeforeIssuePre)
 	}
+
+	// FR-006 AC-14 更新跨层准入预期，FR-005 选型断言保留：后续 201/冻结快照端到端断言在目标机恢复当前周期就绪后原样执行（未就绪拒绝由 FR-006 AC-13/AC-23 专项测试覆盖）。
+	setConversationRunnerMSBState(t, fx.f.s, runner.ID, "ready")
 
 	// AC-12 explicit binding via /api/runs and /api/issues/:id/dispatch skips model.
 	explicitBody := map[string]any{"workflowId": explicitWF.ID, "projectId": selProj1}
@@ -723,4 +748,35 @@ func TestMicrosandboxAutoSelectionRunAndPreflightHTTP(t *testing.T) {
 	if modelCalls <= callsBeforeStart {
 		t.Fatalf("expected model to select for repository without preference: calls before=%d after=%d", callsBeforeStart, modelCalls)
 	}
+}
+
+func setChatExecutionRunner(t *testing.T, s *repo.Store, userID int64, sessionID, runnerID string) {
+	t.Helper()
+	stored, ok := s.AssistantSession(userID, sessionID)
+	if !ok {
+		t.Fatalf("session %s missing", sessionID)
+	}
+	stored.ExecutionTarget = &domain.AssistantExecutionTarget{Pool: domain.ExecutionModeRunner, RunnerID: runnerID}
+	if err := s.PutAssistantSession(userID, stored); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func attachReadyMSBChatRunner(t *testing.T, s *repo.Store, userID int64, sessionID string) string {
+	t.Helper()
+	rid := "msb-chat-bound-" + sessionID
+	r := domain.Runner{ID: rid, Name: rid, OwnerUserID: userID, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline}
+	if err := s.RegisterRunner(r, false); err != nil {
+		t.Fatal(err)
+	}
+	setConversationRunnerMSBState(t, s, rid, "ready")
+	stored, ok := s.AssistantSession(userID, sessionID)
+	if !ok {
+		t.Fatalf("session %s missing", sessionID)
+	}
+	stored.ExecutionTarget = &domain.AssistantExecutionTarget{Pool: domain.ExecutionModeRunner, RunnerID: rid}
+	if err := s.PutAssistantSession(userID, stored); err != nil {
+		t.Fatal(err)
+	}
+	return rid
 }

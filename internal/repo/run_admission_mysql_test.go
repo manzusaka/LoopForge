@@ -441,7 +441,7 @@ func TestMySQLAutoAssignAdmissionConcurrentAcrossTargets(t *testing.T) {
 	promoted := make([][]string, 2)
 	concurrently(2, func(i int) error {
 		var err error
-		promoted[i], err = stores[i].promoteBucket(targetKeys[i], plans[i])
+		promoted[i], _, err = stores[i].promoteBucket(targetKeys[i], plans[i], nil)
 		return err
 	})
 	all := slices.Concat(promoted...)
@@ -464,4 +464,97 @@ func TestMySQLAutoAssignAdmissionConcurrentAcrossTargets(t *testing.T) {
 		t.Fatalf("unlimited platform remaining promotions = %v, %v", promotedRest, err)
 	}
 	assertLoad(total-3*limit, limit)
+}
+
+func TestMySQLFixedMicrosandboxPromotionRecheckAndCancelCAS(t *testing.T) {
+	stores, prefix := admissionMySQLStores(t)
+	s := stores[0]
+	runnerID := prefix + "-msb-r"
+	if err := s.PutRunner(domain.Runner{ID: runnerID, Name: runnerID, OwnerUserID: 5, Status: domain.RunnerStatusOnline}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.DB.Table("runners").Where("id = ?", runnerID).Delete(map[string]any{}) })
+	if err := s.SetRunnerRunLimit(runnerID, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := []string{prefix + "-occ", prefix + "-q1", prefix + "-q2", prefix + "-q3"}
+	admissionMySQLCleanup(t, s, ids)
+	put := func(id string, status string, drv string, delay time.Duration) domain.Run {
+		p := domain.SandboxProfile{ID: id, Driver: domain.SandboxDriverMicrosandbox}
+		if drv == domain.SandboxDriverDocker {
+			p.Driver = domain.SandboxDriverDocker
+		}
+		run := domain.Run{ID: id, Status: status, CreatedAt: time.Now().UTC().Add(delay),
+			ExecutionContext: domain.TelemetryContext{ProjectID: "p", ExecutionRunnerID: runnerID},
+			WorkflowSnapshot: domain.WorkflowDefinition{SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: p}}}
+		if err := s.PutRun(run); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	put(ids[0], "running", domain.SandboxDriverMicrosandbox, 0)
+	put(ids[1], "running", domain.SandboxDriverMicrosandbox, time.Millisecond)
+	put(ids[2], "running", domain.SandboxDriverMicrosandbox, 2*time.Millisecond)
+	put(ids[3], "running", domain.SandboxDriverDocker, 3*time.Millisecond)
+	base := time.Now().UTC().Add(-time.Minute)
+	for i, id := range ids[1:] {
+		s.DB.Table("runs").Where("id = ?", id).Update("queue_entered_at", base.Add(time.Duration(i)*time.Millisecond))
+	}
+
+	occ, _ := s.RunState(ids[0])
+	occ.Status = "succeeded"
+	if err := s.PutRun(occ); err != nil {
+		t.Fatal(err)
+	}
+	var failedMu sync.Mutex
+	var failedIDs []string
+	eval := &AutoAssignEvaluator{
+		CheckFixedRunReady: func(run domain.Run) string {
+			if run.WorkflowSnapshot.SandboxSnapshot != nil && run.WorkflowSnapshot.SandboxSnapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+				return "原机 Microsandbox 出队复查未通过"
+			}
+			return ""
+		},
+		OnAutoRunFailed: func(id string) {
+			failedMu.Lock()
+			failedIDs = append(failedIDs, id)
+			failedMu.Unlock()
+		},
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = stores[0].CancelQueuedRun(ids[1]) }()
+	go func() {
+		defer wg.Done()
+		_, err := stores[1].PromoteQueuedRunsWithAuto(eval)
+		if err != nil {
+			t.Errorf("promote: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	q1, _ := s.RunState(ids[1])
+	q2, _ := s.RunState(ids[2])
+	q3, _ := s.RunState(ids[3])
+	if q1.Status != "failed" && q1.Status != "cancelled" {
+		t.Fatalf("q1 must be failed or cancelled, got %s", q1.Status)
+	}
+	if q2.Status != "failed" || q2.AdmissionState != "unstarted" {
+		t.Fatalf("q2 expected failed/unstarted on MySQL CAS, got %s/%s", q2.Status, q2.AdmissionState)
+	}
+	if q3.Status != "running" || q3.AdmissionState != "held" {
+		t.Fatalf("docker q3 should occupy freed slot, got %s/%s", q3.Status, q3.AdmissionState)
+	}
+	loads, err := s.LoadSnapshots([]string{runnerID})
+	if err != nil || loads["runner:"+runnerID].OccupiedRuns != 1 {
+		t.Fatalf("expected exactly 1 occupied slot on MySQL, got %+v err=%v", loads, err)
+	}
+	// Re-promote must not change q2 again or promote q1 after failure/cancel.
+	beforeRev := q2.Revision
+	s.PromoteQueuedRunsWithAuto(eval)
+	q2After, _ := s.RunState(ids[2])
+	if q2After.Revision != beforeRev || q2After.Status != "failed" {
+		t.Fatalf("failed q2 mutated on second promotion: %+v", q2After)
+	}
 }

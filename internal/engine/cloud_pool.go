@@ -252,10 +252,18 @@ func (e *Engine) bindPoolRunner(ctx context.Context, run domain.Run, nodeID stri
 		return run, nil
 	}
 	previous := strings.TrimSpace(ec.ExecutionRunnerID)
+	msbPool := false
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; snapshot != nil && snapshot.Profile.Driver == domain.SandboxDriverMicrosandbox {
+		msbPool = true
+	}
 	if previous != "" && !convert {
 		runner, ok := e.repo.Runner(previous)
 		if ok && runner.Status == domain.RunnerStatusOnline {
-			return run, nil
+			// Keep an online pool runner for non-MSB drivers, when the workspace
+			// already has progress on it, or when it still passes MSB admission.
+			if !msbPool || hasWorkspaceProgress(run, nodeID) || microsandboxRunnerAdmissionAllowed(runner) {
+				return run, nil
+			}
 		}
 		// The checkout lives only on that machine: nodes do not push
 		// intermediate commits, so another machine would continue without
@@ -276,7 +284,11 @@ func (e *Engine) bindPoolRunner(ctx context.Context, run domain.Run, nodeID stri
 	var compatible func(domain.Runner) bool
 	// 仅 native 家族按池内机器 native 能力过滤；Docker 与 Microsandbox 从通用合格池机器分配。
 	// Microsandbox 机器兼容匹配与就绪准入交 FR-006。
-	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; run.WorkflowSnapshot.AutoSelectSandbox && snapshot != nil && domain.NativeSandboxDriver(snapshot.Profile.Driver) {
+	if snapshot := run.WorkflowSnapshot.SandboxSnapshot; msbPool && snapshot != nil {
+		compatible = func(runner domain.Runner) bool {
+			return microsandboxRunnerAdmissionAllowed(runner)
+		}
+	} else if snapshot := run.WorkflowSnapshot.SandboxSnapshot; run.WorkflowSnapshot.AutoSelectSandbox && snapshot != nil && domain.NativeSandboxDriver(snapshot.Profile.Driver) {
 		repositories := run.RepositoryContexts()
 		compatible = func(runner domain.Runner) bool {
 			return sopNativeRunnerSupports(runner, snapshot.Profile.Driver, run.WorkflowSnapshot, repositories)
@@ -289,13 +301,17 @@ func (e *Engine) bindPoolRunner(ctx context.Context, run domain.Run, nodeID stri
 		if runner, ok = e.pickPoolRunner(label, compatible); ok {
 			break
 		}
+		waitCondition := "在线"
+		if msbPool {
+			waitCondition = "Microsandbox 就绪"
+		}
 		if time.Now().After(deadline) {
-			return run, fmt.Errorf("云端执行池（%s）在 %d 分钟内没有在线的执行机器，请确认执行机器已启动并在线后重试", label, int(poolBindWait/time.Minute))
+			return run, fmt.Errorf("云端执行池（%s）在 %d 分钟内没有%s的执行机器，请确认执行机器已启动并通过检查后重试", label, int(poolBindWait/time.Minute), waitCondition)
 		}
 		if !announced {
 			announced = true
 			e.updateRun(run.ID, func(c *domain.Run) {
-				e.event(c, nodeID, "execution.waiting", fmt.Sprintf("云端执行池（%s）暂无在线的执行机器，最多等待 %d 分钟", label, int(poolBindWait/time.Minute)))
+				e.event(c, nodeID, "execution.waiting", fmt.Sprintf("云端执行池（%s）暂无%s的执行机器，最多等待 %d 分钟", label, waitCondition, int(poolBindWait/time.Minute)))
 			})
 		}
 		select {
@@ -363,4 +379,10 @@ func (e *Engine) waitForBoundPoolRunner(ctx context.Context, run domain.Run, nod
 		case <-ticker.C:
 		}
 	}
+}
+
+func (e *Engine) cloudPoolServesProject(projectID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cloudPool.serves(projectID)
 }
