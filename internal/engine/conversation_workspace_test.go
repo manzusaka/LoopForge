@@ -841,3 +841,53 @@ func TestConversationWorkspaceReportsLossWhenNothingSurvived(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMicrosandboxWorkspaceRebuildAdmissionBlocksUntilRunnerReady(t *testing.T) {
+	e, s := retryEngine(t)
+	msb := putMicrosandboxAsset(t, s, "msb-rebuild-box", "proj-rb", false, "JDK 21")
+	runner := putStartMSBRunner(t, s, "msb-rebuild-runner", 1, nil)
+	setRunnerMSBReadiness(t, s, runner.ID, "unready")
+
+	cleaned := time.Now().UTC()
+	run := domain.Run{
+		ID: "msb-rebuild-run", Kind: domain.RunKindWorkspace, Status: "succeeded",
+		ExecutionContext: domain.TelemetryContext{ProjectID: "proj-rb", ResponsibleUserID: 1, ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID},
+		WorkflowSnapshot: domain.WorkflowDefinition{SandboxProfileID: msb.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb}},
+		Nodes:            map[string]*domain.NodeRun{},
+	}
+	if err := s.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB.Table("runs").Where("id = ?", run.ID).Update("workspace_cleaned_at", cleaned).Error; err != nil {
+		t.Fatal(err)
+	}
+	run, _ = s.RunState(run.ID)
+
+	// 1. restoreCheckpointBeforeExecution SavedAt==nil branch must check MSB admission before touching cleanup/restore.
+	if err := e.restoreCheckpointBeforeExecution(context.Background(), run); err == nil || !strings.Contains(err.Error(), "Microsandbox") {
+		t.Fatalf("expected rebuild admission error from restoreCheckpointBeforeExecution, got %v", err)
+	}
+	got, _ := s.RunState(run.ID)
+	if got.WorkspaceCleanedAt.IsZero() {
+		t.Fatal("failed rebuild admission cleared WorkspaceCleanedAt")
+	}
+
+	// 2. EnsureConversationWorkspace rebuild path also blocked.
+	token, err := e.BeginConversationWorkspaceUse(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.EnsureConversationWorkspace(context.Background(), run.ID, token); err == nil || !strings.Contains(err.Error(), "Microsandbox") {
+		t.Fatalf("expected EnsureConversationWorkspace rebuild to fail MSB admission, got %v", err)
+	}
+	got, _ = s.RunState(run.ID)
+	if got.WorkspaceCleanedAt.IsZero() {
+		t.Fatal("failed EnsureConversationWorkspace cleared WorkspaceCleanedAt")
+	}
+
+	// 3. Original runner ready in current epoch -> same recovery path passes admission.
+	setRunnerMSBReadiness(t, s, runner.ID, "ready")
+	if err := e.restoreCheckpointBeforeExecution(WithConversationWorkspaceToken(context.Background(), token, run.ID), run); err != nil {
+		t.Fatalf("restoreCheckpointBeforeExecution after ready failed: %v", err)
+	}
+}

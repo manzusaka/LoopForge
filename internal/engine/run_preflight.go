@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -247,6 +248,7 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	if _, err := e.ResolveRunProjectCredentialEnv(ctx, domain.Run{WorkflowSnapshot: wf, ExecutionContext: ec}); err != nil {
 		return out, err
 	}
+	targetEC := ec
 	var profile domain.SandboxProfile
 	var candidates []autoAssignCandidate
 	switch {
@@ -323,6 +325,10 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 			name := cmp.Or(executor.Name, executor.Kind, lang.Text("责任人的默认执行器", "the responsible user's default executor"))
 			out.Warnings = append(out.Warnings, fmt.Sprintf(lang.Text("执行器「%s」在当前环境不可用。运行到对应步骤时会失败，可配置后重试。", "Executor %q is unavailable in this environment. Configure it before running the affected step."), name))
 		}
+	}
+	out, err = e.applyPreflightMicrosandboxAdmission(out, wf, repositories, targetEC, autoAssign, profile, lang)
+	if err != nil {
+		return out, err
 	}
 	gitTokenStatus := "pending"
 	checkedHTTPS, missingHTTPS := 0, false
@@ -419,4 +425,127 @@ func unconditionalSOPSteps(wf domain.WorkflowDefinition) map[string]bool {
 		reaches(node.ID)
 	}
 	return cache
+}
+
+type preflightSandboxClass struct {
+	determined   bool
+	msbSelected  bool
+	msbCandidate bool
+}
+
+// classifyPreflightSandbox distinguishes a determined Microsandbox selection
+// (explicit binding, valid repository preference, or sole supported choice)
+// from multiple choices still awaiting the Agent. The rank-0 preview profile
+// is never enough by itself to treat selection as determined (AC-10, AC-11).
+func (e *Engine) classifyPreflightSandbox(wf domain.WorkflowDefinition, projectID string, repositories []domain.RepositoryContext, profile domain.SandboxProfile, supported func(domain.SandboxProfile) bool) preflightSandboxClass {
+	if !wf.AutoSelectSandbox {
+		return preflightSandboxClass{determined: true, msbSelected: profile.Driver == domain.SandboxDriverMicrosandbox}
+	}
+	choices := e.repo.ConversationSandboxes(projectID)
+	choices = slices.DeleteFunc(choices, func(p domain.SandboxProfile) bool { return !supported(p) })
+	msbCandidate := slices.ContainsFunc(choices, func(p domain.SandboxProfile) bool { return p.Driver == domain.SandboxDriverMicrosandbox })
+	if preferred, err := e.repositorySandboxPreference(projectID, repositories); err == nil && preferred != "" {
+		return preflightSandboxClass{determined: true, msbSelected: profile.Driver == domain.SandboxDriverMicrosandbox, msbCandidate: msbCandidate}
+	}
+	if len(choices) == 1 {
+		return preflightSandboxClass{determined: true, msbSelected: profile.Driver == domain.SandboxDriverMicrosandbox, msbCandidate: msbCandidate}
+	}
+	return preflightSandboxClass{determined: false, msbCandidate: msbCandidate}
+}
+
+// applyPreflightMicrosandboxAdmission is read-only: it never calls the model,
+// enqueues runs, reserves slots or changes candidate order. Returns (nil, nil)
+// when Microsandbox is not involved.
+func (e *Engine) applyPreflightMicrosandboxAdmission(out SOPRunPreflight, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext, targetEC domain.TelemetryContext, autoAssign bool, profile domain.SandboxProfile, lang locale.Language) (SOPRunPreflight, error) {
+	var supported func(domain.SandboxProfile) bool
+	var general []autoAssignCandidate
+	if autoAssign {
+		var err error
+		general, err = e.generalAutoAssignCandidates(wf, targetEC, repositories)
+		if err != nil {
+			return out, nil
+		}
+		supported = func(p domain.SandboxProfile) bool {
+			return slices.ContainsFunc(general, func(c autoAssignCandidate) bool { return e.candidateSupportsSandbox(c, p.Driver) })
+		}
+	} else {
+		supported, _ = e.sopSandboxSupportFilter(wf, &targetEC, repositories)
+	}
+	cls := e.classifyPreflightSandbox(wf, targetEC.ProjectID, repositories, profile, supported)
+	if !(cls.determined && cls.msbSelected || !cls.determined && cls.msbCandidate) {
+		return out, nil
+	}
+
+	readyCount := 0
+	wouldQueue := false
+	blockerReason := ""
+	msbAdmission := e.sandboxDriverAdmission(domain.SandboxDriverMicrosandbox)
+	switch {
+	case autoAssign:
+		var readyCandidates []autoAssignCandidate
+		for _, c := range general {
+			if msbAdmission.evaluate(sandboxAdmissionTarget{runner: c.runner}).allowed {
+				readyCandidates = append(readyCandidates, c)
+			}
+		}
+		readyCount = len(readyCandidates)
+		if readyCount > 0 {
+			var sharedIDs []string
+			for _, c := range readyCandidates {
+				if c.shared {
+					sharedIDs = append(sharedIDs, c.runner.ID)
+				}
+			}
+			if loads, err := e.repo.LoadSnapshots(sharedIDs); err == nil {
+				wouldQueue = len(rankAutoAssignCandidates(readyCandidates, loads, e.repo.PlatformRunnerRunLimit())) == 0
+			}
+		}
+		blockerReason = lang.Text("当前允许范围内没有 Microsandbox 就绪的执行机器：请确认目标机器在线、Runner 版本不低于 "+domain.RunnerVersionMicrosandbox+"、已完成当前上线周期检查并通过 msb doctor 与 Docker 检查", "No Microsandbox-ready runner is available in the allowed scope: verify the runner is online, on Runner "+domain.RunnerVersionMicrosandbox+"+, has a current-epoch check report, and passes msb doctor and Docker checks.")
+	case targetEC.ExecutionPool == domain.ExecutionModeCloud && !targetEC.ExecutionPinned && !targetEC.WorkflowRunnerPinned:
+		readyPool := e.readyMicrosandboxPoolRunners(targetEC.ProjectID)
+		readyCount = len(readyPool)
+		if readyCount > 0 {
+			if loads, err := e.repo.LoadSnapshots(nil); err == nil {
+				limit := e.repo.PlatformRunnerRunLimit()
+				load := loads[repo.PlatformAdmissionBucketKey]
+				wouldQueue = limit > 0 && (load.OccupiedRuns >= limit || load.QueuedRuns > 0)
+			}
+		}
+		// Pool blockers use aggregate wording and never identify individual nodes.
+		blockerReason = lang.Text("平台执行机器池内暂无 Microsandbox 就绪的执行机器，请等待池节点完成当前上线周期检查并通过 msb doctor 与 Docker 检查后重试", "No Microsandbox-ready runner in the platform pool right now. Wait for pool nodes to pass current-epoch msb doctor and Docker checks.")
+	default:
+		runner, verdict := e.checkMicrosandboxRunnerAdmission(targetEC.ExecutionRunnerID)
+		if verdict.allowed {
+			readyCount = 1
+			if loads, err := e.repo.LoadSnapshots([]string{runner.ID}); err == nil {
+				key, limit := repo.PlatformAdmissionBucketKey, e.repo.PlatformRunnerRunLimit()
+				if runner.OwnerUserID > 0 {
+					key, limit = "runner:"+runner.ID, runner.RunLimit
+				}
+				load := loads[key]
+				wouldQueue = limit > 0 && (load.OccupiedRuns >= limit || load.QueuedRuns > 0)
+			}
+		}
+		detailAllowed := runner.OwnerUserID == 0 || e.canViewRunnerDiagnostics(runner, targetEC.ProjectID, targetEC.ResponsibleUserID, false)
+		if detailAllowed {
+			blockerReason = verdict.reason
+		} else {
+			blockerReason = lang.Text("目标执行机器未满足 Microsandbox 启动条件，请确认机器状态或联系有权限成员查看诊断", "The target runner does not meet Microsandbox readiness conditions. Check its status or ask an authorized member for diagnostics.")
+		}
+	}
+
+	if cls.determined && cls.msbSelected {
+		if readyCount == 0 {
+			out.Blocker = blockerReason
+			return out, errors.New(blockerReason)
+		}
+		if wouldQueue {
+			out.Warnings = append(out.Warnings, lang.Text("提交后可能排队：当前 Microsandbox 就绪的执行机器运行名额已满或已有排队任务，提交后任务将进入队列等待名额。", "Submission may queue: Microsandbox-ready runners are at capacity or already have queued tasks; the run will wait in the queue."))
+		}
+		return out, nil
+	}
+	if readyCount == 0 {
+		out.Warnings = append(out.Warnings, lang.Text("潜在风险：多个沙箱候选仍待运行时 Agent 选择，其中包含 Microsandbox，但当前允许范围内暂无 Microsandbox 就绪执行机器；若 Agent 选定 Microsandbox 可能无法启动。本次预检不阻塞其他沙箱选型。", "Potential risk: multiple sandbox candidates await runtime Agent selection, including Microsandbox, but no Microsandbox-ready runner is currently available in scope. Preflight does not block other sandbox choices."))
+	}
+	return out, nil
 }

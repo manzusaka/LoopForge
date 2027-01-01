@@ -3,8 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"log"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"testing"
@@ -119,7 +119,15 @@ func TestConversationMicrosandboxSelectionAndLockHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := h.repo.PutAssistantSession(u.ID, domain.AssistantSession{ID: "wb-msb-chat", ProjectID: "workbench", SandboxProfileID: "wb-msb"}); err != nil {
+	wbRunner := domain.Runner{ID: "wb-msb-ready-runner", Name: "wb msb", OwnerUserID: u.ID, OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline}
+	if err := h.repo.RegisterRunner(wbRunner, false); err != nil {
+		t.Fatal(err)
+	}
+	setConversationRunnerMSBState(t, h.repo, wbRunner.ID, "ready")
+	if err := h.repo.PutAssistantSession(u.ID, domain.AssistantSession{
+		ID: "wb-msb-chat", ProjectID: "workbench", SandboxProfileID: "wb-msb",
+		ExecutionTarget: &domain.AssistantExecutionTarget{Pool: domain.ExecutionModeRunner, RunnerID: wbRunner.ID},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	sess := &AgentToolSession{Mode: AgentToolAssistant, ProjectID: "workbench", UserID: u.ID, User: u, ChatSessionID: "wb-msb-chat", ChatOwnerID: u.ID}
@@ -365,7 +373,13 @@ func TestMicrosandboxSnapshotAccessProtectedHTTP(t *testing.T) {
 	if err := f.s.PutSandbox(msb); err != nil {
 		t.Fatal(err)
 	}
-	ws, err := f.e.StartConversationWorkspace("secret workspace", domain.TelemetryContext{ProjectID: selProj1}, msb.ID)
+	// FR-006 AC-01：在绑定机 Microsandbox 就绪下创建快照，验证后续快照读取权限。
+	secretRunner := domain.Runner{ID: "secret-msb-ready-runner", Name: "secret msb", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline}
+	if err := f.s.RegisterRunner(secretRunner, false); err != nil {
+		t.Fatal(err)
+	}
+	setConversationRunnerMSBState(t, f.s, secretRunner.ID, "ready")
+	ws, err := f.e.StartConversationWorkspace("secret workspace", domain.TelemetryContext{ProjectID: selProj1, ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: secretRunner.ID, ExecutionPinned: true}, msb.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

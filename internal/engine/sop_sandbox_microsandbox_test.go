@@ -410,15 +410,26 @@ func TestSOPSandboxMicrosandboxPinnedRunnerExplicitPreflightSnapshotAndRevalidat
 	}
 	ec := domain.TelemetryContext{ProjectID: msbSelectProject, ResponsibleUserID: 1, ExecutionRunnerID: runner.ID, ExecutionPinned: true}
 	runsBefore := len(s.Runs())
+	// FR-006 AC-11/AC-13 更新跨层准入预期，FR-005 选型断言保留：多候选待定且候选含 MSB 时预检仅警告风险不阻塞，模型调用仍为 0。
 	check, err := e.PreflightSOPDefinition(context.Background(), wf, nil, ec)
 	if err != nil || check.Blocker != "" || calls != 0 || len(s.Runs()) != runsBefore || check.Sandbox == "" {
-		t.Fatalf("AC-13 unready preflight: check=%+v calls=%d err=%v", check, calls, err)
+		t.Fatalf("AC-11 multi-choice unready preflight should only warn: check=%+v calls=%d err=%v", check, calls, err)
 	}
+	// FR-006 AC-13/AC-14 更新跨层准入预期，FR-005 选型断言保留：模型若选定 MSB，启动准入在未就绪时拒绝且不建 run。
+	if _, startErr := e.StartWithRepositoriesContext(wf.ID, "build with JDK 21", nil, ec); startErr == nil {
+		t.Fatal("FR-006 AC-14 expected start to be rejected on unready MSB runner")
+	}
+	if len(s.Runs()) != runsBefore || calls == 0 {
+		t.Fatalf("FR-006 AC-13 start must reject after selection with no new run: runs=%d calls=%d", len(s.Runs())-runsBefore, calls)
+	}
+	calls = 0
 
-	// AC-08 + AC-18: start with unready MSB selects MSB, keeps pinned runner, freezes snapshot and event.
+	// FR-006 AC-14 更新跨层准入预期，FR-005 选型断言保留：恢复 ready 后执行原 FR-005 全部快照/绑定/事件断言。
+	setRunnerMSBReadiness(t, s, runner.ID, "ready")
+	// AC-08 + AC-18: start on ready MSB selects MSB, keeps pinned runner, freezes snapshot and event.
 	run, err := e.StartWithRepositoriesContext(wf.ID, "build with JDK 21", nil, ec)
 	if err != nil {
-		t.Fatalf("AC-08 start with unready MSB failed: %v", err)
+		t.Fatalf("AC-08 start with ready MSB failed: %v", err)
 	}
 	stored, ok := s.RunState(run.ID)
 	if !ok {
@@ -456,6 +467,16 @@ func TestSOPSandboxMicrosandboxPinnedRunnerExplicitPreflightSnapshotAndRevalidat
 	setRunnerMSBReadiness(t, s, runner.ID, "unready")
 	explicitCalls := 0
 	e.SelectSOPSandbox = func(context.Context, SOPSandboxSelection) string { explicitCalls++; return otherPreferred.ID }
+	// FR-006 AC-10/AC-14 更新跨层准入预期，FR-005 选型断言保留：显式绑定 MSB 未就绪时预检 Blocker 且启动拒绝、模型调用 0。
+	explicitBlockedPre, explicitPreErr := e.PreflightSOPRun(context.Background(), explicitWF.ID, repoContexts, ec)
+	if explicitPreErr == nil || explicitBlockedPre.Blocker == "" || explicitBlockedPre.Sandbox == "" || explicitCalls != 0 {
+		t.Fatalf("FR-006 AC-10 explicit unready preflight must block without model: %+v calls=%d err=%v", explicitBlockedPre, explicitCalls, explicitPreErr)
+	}
+	runsBeforeExplicit := len(s.Runs())
+	if _, startErr := e.StartWithRepositoriesContext(explicitWF.ID, "explicit", repoContexts, ec); startErr == nil || len(s.Runs()) != runsBeforeExplicit {
+		t.Fatalf("FR-006 AC-14 explicit unready start must fail without new run: err=%v", startErr)
+	}
+	setRunnerMSBReadiness(t, s, runner.ID, "ready")
 	explicitPreflight, err := e.PreflightSOPRun(context.Background(), explicitWF.ID, repoContexts, ec)
 	if err != nil || explicitPreflight.Blocker != "" || explicitCalls != 0 {
 		t.Fatalf("explicit preflight: %+v calls=%d err=%v", explicitPreflight, explicitCalls, err)
@@ -644,11 +665,12 @@ func TestBindPoolRunnerMicrosandboxIgnoresNativeCompatibility(t *testing.T) {
 	e, s, _ := newMicrosandboxSelectEngine(t)
 	const label = "pool=msb-bind"
 	e.ConfigureCloudRunnerPool(CloudRunnerPool{Label: label, Projects: []string{msbSelectProject}, Required: true})
-	pr := domain.Runner{ID: "msb-bind-pool-r1", Name: "unready pool runner", OS: "linux", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", Labels: []string{label}, NativeSandboxAvailable: false}
+	pr := domain.Runner{ID: "msb-bind-pool-r1", Name: "unready pool runner", OS: "linux", Arch: "amd64", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", Labels: []string{label}, NativeSandboxAvailable: false}
 	if err := s.PutRunner(pr); err != nil {
 		t.Fatal(err)
 	}
-	setRunnerMSBReadiness(t, s, pr.ID, "unready")
+	// FR-006 AC-16 更新跨层准入预期，FR-005 选型断言保留：池绑定过滤改为 Microsandbox 就绪后，本用例在 pr 就绪下验证不按 native 能力过滤。
+	setRunnerMSBReadiness(t, s, pr.ID, "ready")
 	msb := putMicrosandboxAsset(t, s, "msb-pool-bound", msbSelectProject, false, "JDK 21")
 	run := domain.Run{
 		ID: "run-msb-pool-bind", Status: "running",
@@ -672,5 +694,51 @@ func TestBindPoolRunnerMicrosandboxIgnoresNativeCompatibility(t *testing.T) {
 	}
 	if bound.WorkflowSnapshot.SandboxSnapshot == nil || bound.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
 		t.Fatalf("pool binding altered frozen microsandbox snapshot: %+v", bound.WorkflowSnapshot.SandboxSnapshot)
+	}
+}
+
+func TestBindPoolRunnerMicrosandboxSkipsUnreadyPoolNode(t *testing.T) {
+	oldWait := poolBindWait
+	poolBindWait = 100 * time.Millisecond
+	t.Cleanup(func() { poolBindWait = oldWait })
+
+	e, s, _ := newMicrosandboxSelectEngine(t)
+	const label = "pool=msb-bind-unready"
+	e.ConfigureCloudRunnerPool(CloudRunnerPool{Label: label, Projects: []string{msbSelectProject}, Required: true})
+	pr1 := domain.Runner{ID: "msb-bind-unready-r1", Name: "pool r1", OS: "linux", Arch: "amd64", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", Labels: []string{label}, NativeSandboxAvailable: false}
+	pr2 := domain.Runner{ID: "msb-bind-unready-r2", Name: "pool r2", OS: "linux", Arch: "amd64", Status: domain.RunnerStatusOnline, RunnerVersion: "99.0.0", Labels: []string{label}, NativeSandboxAvailable: false}
+	for _, r := range []domain.Runner{pr1, pr2} {
+		if err := s.RegisterRunner(r, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRunnerMSBReadiness(t, s, pr1.ID, "unready")
+	setRunnerMSBReadiness(t, s, pr2.ID, "ready")
+	msb := putMicrosandboxAsset(t, s, "msb-pool-unready-skip", msbSelectProject, false, "JDK 21")
+	run := domain.Run{
+		ID: "run-msb-pool-skip", Status: "running",
+		ExecutionContext: domain.TelemetryContext{ProjectID: msbSelectProject, ExecutionMode: domain.ExecutionModeCloud, ExecutionPool: domain.ExecutionModeCloud},
+		WorkflowSnapshot: domain.WorkflowDefinition{
+			SandboxProfileID: msb.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb},
+		},
+		Nodes: map[string]*domain.NodeRun{"n1": {NodeID: "n1", Status: "pending"}},
+	}
+	if err := s.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := e.bindPoolRunner(context.Background(), run, "n1")
+	if err != nil || bound.ExecutionContext.ExecutionRunnerID != pr2.ID {
+		t.Fatalf("pool must bind ready pr2 instead of unready pr1: runner=%q err=%v", bound.ExecutionContext.ExecutionRunnerID, err)
+	}
+	// Both unready -> pool bind must fail/wait rather than bind either node.
+	setRunnerMSBReadiness(t, s, pr2.ID, "unready")
+	run2 := run
+	run2.ID = "run-msb-pool-all-unready"
+	if err := s.PutRun(run2); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.bindPoolRunner(context.Background(), run2, "n1")
+	if err == nil {
+		t.Fatal("expected error when all pool nodes are Microsandbox unready")
 	}
 }

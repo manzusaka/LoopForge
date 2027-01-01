@@ -390,3 +390,68 @@ func TestRetryFailsBeforeMutationWhenFrozenRunnerIsOffline(t *testing.T) {
 		t.Fatalf("failed reconnect mutated run: %+v", current)
 	}
 }
+
+func TestMicrosandboxLoopRetryAdmissionRechecksOriginalRunnerAndDoesNotInterruptRunning(t *testing.T) {
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	runner := domain.Runner{
+		ID: "msb-retry-r", Name: "msb retry", OS: "linux", Arch: "amd64", RunnerVersion: "99.0.0", Status: domain.RunnerStatusOnline,
+		Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline}},
+	}
+	if err := s.RegisterRunner(runner, false); err != nil {
+		t.Fatal(err)
+	}
+	setRunnerMSBReadiness(t, s, runner.ID, "ready")
+	msb := domain.SandboxProfile{ID: "msb-retry-box", Name: "MSB retry", Driver: domain.SandboxDriverMicrosandbox, Dockerfile: &domain.SandboxDockerfile{Content: "FROM alpine\n"}}
+	run := domain.Run{
+		ID: "run-msb-retry", WorkflowID: "retry", Status: "failed",
+		WorkflowSnapshot: domain.WorkflowDefinition{ID: "retry", SandboxProfileID: msb.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb},
+			Nodes: []domain.WorkflowNode{{ID: "work", Type: "command", Command: "true", MaxAttempts: 1}}},
+		ExecutionContext: domain.TelemetryContext{ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID, ProjectID: "p"},
+		Nodes:            map[string]*domain.NodeRun{"work": {NodeID: "work", Status: "failed", Attempt: 1, Error: "failed"}},
+	}
+	if err := s.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	e := New(s, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces")))
+	e.ConfigureExecution("", "", 0, false)
+
+	// Diagnose worsens (Doctor fails while online) -> explicit Retry rejected on original runner and state unchanged.
+	setRunnerMSBReadiness(t, s, runner.ID, "unready")
+	err = e.Retry(run.ID, "work", "retry", "")
+	if err == nil || !strings.Contains(err.Error(), "Microsandbox") {
+		t.Fatalf("AC-17 expected retry rejection on unready MSB runner, got %v", err)
+	}
+	current, _ := s.Run(run.ID)
+	if current.Status != "failed" || current.Nodes["work"].Status != "failed" || current.Nodes["work"].Attempt != 1 ||
+		current.WorkflowSnapshot.SandboxSnapshot == nil || current.WorkflowSnapshot.SandboxSnapshot.Profile.Driver != domain.SandboxDriverMicrosandbox {
+		t.Fatalf("AC-17 failed retry mutated run state/snapshot: %+v", current)
+	}
+
+	// Running instance is never interrupted by readiness change nor checked per node.
+	runningLoop := domain.Run{
+		ID: "run-msb-still-running", WorkflowID: "retry", Status: "running",
+		WorkflowSnapshot: domain.WorkflowDefinition{ID: "retry", SandboxProfileID: msb.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: msb},
+			Nodes: []domain.WorkflowNode{{ID: "work", Type: "command", Command: "true"}}},
+		ExecutionContext: domain.TelemetryContext{ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID, ProjectID: "p"},
+		Nodes:            map[string]*domain.NodeRun{"work": {NodeID: "work", Status: "running"}},
+	}
+	if err := s.PutRun(runningLoop); err != nil {
+		t.Fatal(err)
+	}
+	// Promotion / evaluation passes must not touch running MSB runs.
+	e.promoteQueuedRuns()
+	stillRunning, _ := s.Run(runningLoop.ID)
+	if stillRunning.Status != "running" || stillRunning.Nodes["work"].Status != "running" {
+		t.Fatalf("AC-17 running LOOP was interrupted by MSB readiness change: %s", stillRunning.Status)
+	}
+
+	// Restore runner readiness -> retry admission check passes on original machine without model/change.
+	setRunnerMSBReadiness(t, s, runner.ID, "ready")
+	if err := e.checkMicrosandboxRetryAdmission(run); err != nil {
+		t.Fatalf("expected retry admission to pass after original runner ready: %v", err)
+	}
+}

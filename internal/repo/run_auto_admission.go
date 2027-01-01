@@ -24,7 +24,11 @@ type AutoAssignPlan struct {
 type AutoAssignEvaluator struct {
 	EvaluateAutoRun       func(run domain.Run, targetBucket string, runner *domain.Runner) (AutoAssignPlan, bool)
 	CheckAutoRunReachable func(run domain.Run, now time.Time) (failReason string)
-	OnAutoRunFailed       func(runID string)
+	// CheckFixedRunReady checks a fixed-queue run before granting it a slot.
+	// "" means ready; non-empty is the failure reason. nil disables the check.
+	// It runs read-only outside the promotion transaction.
+	CheckFixedRunReady func(run domain.Run) string
+	OnAutoRunFailed    func(runID string)
 }
 
 func validProjectAutoRun(run domain.Run) bool {
@@ -169,6 +173,7 @@ func (r *RunsRepo) PromoteQueuedRunsWithAuto(eval *AutoAssignEvaluator) ([]strin
 	}
 	slices.Sort(keys)
 	var promoted []string
+	var failedFixedAll []string
 	var errs []error
 	for _, key := range keys {
 		var runner *domain.Runner
@@ -180,10 +185,45 @@ func (r *RunsRepo) PromoteQueuedRunsWithAuto(eval *AutoAssignEvaluator) ([]strin
 			errs = append(errs, fmt.Errorf("evaluate %s queue: %w", key, err))
 			continue
 		}
-		ids, err := r.promoteBucket(key, plans)
+		// Precompute fixed-queue readiness failures outside the bucket transaction
+		// (never open another DB connection inside the bucket lock transaction).
+		// Skip when the bucket is currently full so Docker/Native full queues pay no
+		// extra row deserialization every promotion tick.
+		fixedFail := map[string]string{}
+		if eval != nil && eval.CheckFixedRunReady != nil && !strings.HasPrefix(key, projectAutoBucketPrefix) {
+			scope := newAdmissionScope(r.DB)
+			limit, lerr := scope.limit(key)
+			if lerr != nil {
+				errs = append(errs, fmt.Errorf("read limit %s: %w", key, lerr))
+				continue
+			}
+			bucketFull := false
+			if limit > 0 {
+				occupied, oerr := scope.occupied(key, "")
+				if oerr != nil {
+					errs = append(errs, fmt.Errorf("read occupied %s: %w", key, oerr))
+					continue
+				}
+				bucketFull = occupied >= limit
+			}
+			if !bucketFull {
+				fixedFail, err = r.fixedQueueFailures(key, eval.CheckFixedRunReady)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("check fixed %s queue: %w", key, err))
+					continue
+				}
+			}
+		}
+		ids, failedFixed, err := r.promoteBucket(key, plans, fixedFail)
 		promoted = append(promoted, ids...)
+		failedFixedAll = append(failedFixedAll, failedFixed...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("promote %s: %w", key, err))
+		}
+	}
+	if eval != nil && eval.OnAutoRunFailed != nil {
+		for _, id := range failedFixedAll {
+			eval.OnAutoRunFailed(id)
 		}
 	}
 	if eval != nil && eval.CheckAutoRunReachable != nil {
@@ -250,8 +290,36 @@ func (r *RunsRepo) planAutoRuns(keys []string, target string, runner *domain.Run
 	return plans, err
 }
 
-func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, error) {
+// fixedQueueFailures reads queued fixed rows of bucket key read-only and maps
+// runs rejected by check to their failure reason. Elastic project-auto rows are
+// never included.
+func (r *RunsRepo) fixedQueueFailures(key string, check func(domain.Run) string) (map[string]string, error) {
+	out := make(map[string]string)
+	buckets, args := admissionBuckets([]string{key})
+	var rows []runRow
+	if err := r.DB.Select("id", "kind", "quota_bucket", "quota_exempt", "execution_context", "snapshot").
+		Where(buckets, args...).Where("status = ?", "queued").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.QuotaBucket != nil && strings.HasPrefix(*row.QuotaBucket, projectAutoBucketPrefix) {
+			continue
+		}
+		run := runFromRow(row)
+		run.ConcurrencyExempt = row.QuotaExempt != nil && *row.QuotaExempt
+		if run.ExecutionContext.ExecutionPool == domain.ExecutionPoolProjectAuto {
+			continue
+		}
+		if reason := check(run); reason != "" {
+			out[row.ID] = reason
+		}
+	}
+	return out, nil
+}
+
+func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans, fixedFail map[string]string) ([]string, []string, error) {
 	var promoted []string
+	var failedFixed []string
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockAdmissionGate(r.deps, tx, key); err != nil {
 			return err
@@ -295,9 +363,29 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, e
 		if err := q.Order("queue_entered_at, created_at, id").Find(&queued).Error; err != nil {
 			return err
 		}
+		now := time.Now().UTC()
 		for _, row := range queued {
 			if limit > 0 && occupied >= limit {
 				break
+			}
+			if reason, rejected := fixedFail[row.ID]; rejected {
+				// Reached its turn to claim a slot, but original target failed readiness
+				// recheck: fail CAS-guarded without taking a slot or switching machines.
+				res := tx.Model(&runRow{}).Where("id = ? AND status = ? AND revision = ?", row.ID, "queued", row.Revision).
+					Updates(map[string]any{
+						"status": "failed", "admission_state": "unstarted",
+						"revision": gorm.Expr("revision + 1"), "updated_at": now,
+					})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 1 {
+					if err := appendAdmissionRunEvent(tx, row.ID, domain.RunEventFailed, reason, now); err != nil {
+						return err
+					}
+					failedFixed = append(failedFixed, row.ID)
+				}
+				continue
 			}
 			claimed, err := r.promoteQueuedRun(tx, row, key, runner, plans.byID[row.ID])
 			if err != nil {
@@ -311,9 +399,9 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, e
 		return nil
 	}, r.admissionTxOptions()...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return promoted, nil
+	return promoted, failedFixed, nil
 }
 
 func (r *RunsRepo) promoteQueuedRun(tx *gorm.DB, row runRow, key string, runner *domain.Runner, candidate queuedAutoPlan) (bool, error) {

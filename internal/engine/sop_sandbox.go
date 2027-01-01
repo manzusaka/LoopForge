@@ -39,6 +39,34 @@ type SOPSandboxCandidate struct {
 }
 
 func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinition, ec *domain.TelemetryContext, repositories []domain.RepositoryContext, input, workspaceSandboxID string, preflight bool) (domain.SandboxProfile, string, error) {
+	supported, poolLabel := e.sopSandboxSupportFilter(wf, ec, repositories)
+	bind := func(profile domain.SandboxProfile) bool {
+		// 只有 native 家族需要按池内机器 native 能力换绑；Docker 与 Microsandbox
+		// 均保留原机器约束与调度范围（Microsandbox 机器兼容匹配交 FR-006）。
+		if poolLabel == "" || !domain.NativeSandboxDriver(profile.Driver) {
+			return true
+		}
+		// The set of online machines may have changed during the model call.
+		compatible := func(runner domain.Runner) bool {
+			return sopNativeRunnerSupports(runner, profile.Driver, wf, repositories)
+		}
+		target, ok := e.repo.Runner(ec.ExecutionRunnerID)
+		if !ok || !poolRunnerEligible(target, poolLabel) || !compatible(target) {
+			target, ok = e.pickPoolRunner(poolLabel, compatible)
+			if !ok {
+				return false
+			}
+			ec.ExecutionRunnerID = target.ID
+		}
+		return true
+	}
+	return e.selectSOPSandboxForTargets(ctx, wf, *ec, repositories, input, workspaceSandboxID, supported, bind, preflight)
+}
+
+// sopSandboxSupportFilter is the shared FR-005 eligibility predicate for
+// sandbox candidates. It deliberately does not filter Microsandbox by machine
+// readiness; FR-006 admission runs after the sandbox is selected.
+func (e *Engine) sopSandboxSupportFilter(wf domain.WorkflowDefinition, ec *domain.TelemetryContext, repositories []domain.RepositoryContext) (func(domain.SandboxProfile) bool, string) {
 	runner, _ := e.repo.Runner(ec.ExecutionRunnerID)
 	nativeAvailable := runner.SupportsNativeSandbox
 	dockerAvailable := true
@@ -71,27 +99,7 @@ func (e *Engine) selectSOPSandbox(ctx context.Context, wf domain.WorkflowDefinit
 			return nativeAvailable(profile.Driver)
 		}
 	}
-	bind := func(profile domain.SandboxProfile) bool {
-		// 只有 native 家族需要按池内机器 native 能力换绑；Docker 与 Microsandbox
-		// 均保留原机器约束与调度范围（Microsandbox 机器兼容匹配交 FR-006）。
-		if poolLabel == "" || !domain.NativeSandboxDriver(profile.Driver) {
-			return true
-		}
-		// The set of online machines may have changed during the model call.
-		compatible := func(runner domain.Runner) bool {
-			return sopNativeRunnerSupports(runner, profile.Driver, wf, repositories)
-		}
-		target, ok := e.repo.Runner(ec.ExecutionRunnerID)
-		if !ok || !poolRunnerEligible(target, poolLabel) || !compatible(target) {
-			target, ok = e.pickPoolRunner(poolLabel, compatible)
-			if !ok {
-				return false
-			}
-			ec.ExecutionRunnerID = target.ID
-		}
-		return true
-	}
-	return e.selectSOPSandboxForTargets(ctx, wf, *ec, repositories, input, workspaceSandboxID, supported, bind, preflight)
+	return supported, poolLabel
 }
 
 func (e *Engine) selectSOPSandboxForTargets(ctx context.Context, wf domain.WorkflowDefinition, ec domain.TelemetryContext, repositories []domain.RepositoryContext, input, workspaceSandboxID string, supported, bind func(domain.SandboxProfile) bool, preflight bool) (domain.SandboxProfile, string, error) {
