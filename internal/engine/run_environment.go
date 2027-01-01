@@ -198,6 +198,11 @@ func (e *Engine) acquireRunEnvironment(ctx context.Context, run domain.Run, prof
 		}
 		profile, resources = spec.Profile, sandboxResourcesFromSnapshot(spec)
 	}
+	if domain.SandboxDriverKey(profile.Driver) == domain.SandboxDriverMicrosandbox && e.defaultExecutionRunner(current) == "" {
+		if err := e.prepareLocalMicrosandboxImage(ctx, run.ID, localMSBRecipe(profile, resources)); err != nil {
+			return nil, false, err
+		}
+	}
 	ctx = runtime.WithPrivilegedSandboxSetting(ctx, e.repo.PlatformRunnerPrivilegedSandbox)
 	sandbox, err := e.sandboxes.AcquireRunIn(ctx, run.ID, workspaceRunID(current), profile, requirements, credentials, resources)
 	if err != nil {

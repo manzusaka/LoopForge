@@ -465,8 +465,8 @@ func TestMicrosandboxHeartbeatSnapshotEpochAndClientReport(t *testing.T) {
 }
 
 func TestDaemonHeartbeatCarriesMicrosandboxSnapshotAndEpoch(t *testing.T) {
-	if runnerVersion != domain.RunnerVersionMicrosandbox || domain.RunnerVersionMicrosandbox != "0.14.0" {
-		t.Fatalf("daemon runnerVersion=%q want 0.14.0", runnerVersion)
+	if runnerVersion != domain.RunnerVersionMicrosandboxImagePrep || domain.RunnerVersionMicrosandbox != "0.14.0" || domain.RunnerVersionMicrosandboxImagePrep != "0.15.0" {
+		t.Fatalf("daemon runnerVersion=%q want %s", runnerVersion, domain.RunnerVersionMicrosandboxImagePrep)
 	}
 
 	var mu sync.Mutex

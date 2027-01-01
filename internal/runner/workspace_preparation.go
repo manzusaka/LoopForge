@@ -2,9 +2,11 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,7 +99,18 @@ func (d *Daemon) prepareRunnerWorkspace(ctx context.Context, root string, reques
 	}
 	sb, release, err := d.acquireTaskSandbox(ctx, task)
 	if err != nil {
-		return runnerWorkspaceError(err)
+		resp := runnerWorkspaceError(err)
+		var imgErr *runtime.MicrosandboxImageError
+		switch {
+		case errors.As(err, &imgErr):
+			resp.Status = http.StatusConflict
+			resp.Code = domain.WorkspaceErrorImagePrepare
+			resp.Payload, _ = json.Marshal(map[string]string{"stage": imgErr.Stage})
+		case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+			resp.Status = http.StatusConflict
+			resp.Code = domain.WorkspaceErrorCheckoutCanceled
+		}
+		return resp
 	}
 	defer release()
 	checkoutCtx := taskRepositoryContext(ctx, task, sb, request.PreparationInvocation)

@@ -213,7 +213,7 @@ func (e *Engine) materializeRunnerConversationWorkspace(ctx context.Context, run
 	request.RefreshCleanRepositories = false
 	deadline := time.Now().Add(runnerMaterializeBusyWait)
 	for {
-		response, err := e.requestWorkspaceCheckpoint(ctx, run, request)
+		response, err := e.requestWorkspacePrepareRPC(ctx, run, request)
 		if err != nil {
 			return err
 		}

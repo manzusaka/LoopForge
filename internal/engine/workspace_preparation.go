@@ -78,6 +78,11 @@ func (e *Engine) acquireConversationEnvironment(ctx context.Context, run domain.
 		return nil, err
 	}
 	credentials := e.resolveRunCredentials(run)
+	if domain.SandboxDriverKey(profile.Driver) == domain.SandboxDriverMicrosandbox {
+		if err := e.prepareLocalMicrosandboxImage(ctx, run.ID, localMSBRecipe(profile, resources)); err != nil {
+			return nil, err
+		}
+	}
 	ctx = runtime.WithPrivilegedSandboxSetting(ctx, e.repo.PlatformRunnerPrivilegedSandbox)
 	sb, err := e.sandboxes.AcquireRunIn(ctx, run.ID, workspaceRunID(run), profile, requirements, credentials, resources)
 	if err != nil {
@@ -251,7 +256,12 @@ func (e *Engine) remoteWorkspacePreparation(ctx context.Context, run domain.Run,
 	if err != nil {
 		return runtime.WorkspacePreparationStatus{}, err
 	}
-	response, err := e.requestWorkspaceCheckpoint(ctx, run, request)
+	var response domain.RunnerWorkspaceResponse
+	if operation == domain.RunnerWorkspaceOperationPrepare {
+		response, err = e.requestWorkspacePrepareRPC(ctx, run, request)
+	} else {
+		response, err = e.requestWorkspaceCheckpoint(ctx, run, request)
+	}
 	if err != nil {
 		return runtime.WorkspacePreparationStatus{}, err
 	}

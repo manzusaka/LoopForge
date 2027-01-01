@@ -353,6 +353,7 @@ func (b *eventBatcher) taskResult(rawFallback string) string {
 type execResult struct {
 	status        string
 	exitCode      int
+	omitExitCode  bool // suppress CompleteRequest.ExitCode when errMsg already carries the exact exit code
 	result        string
 	errMsg        string
 	dockerExit    string

@@ -693,6 +693,10 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if executionRunner != "" {
 		acquireProfile = domain.SandboxProfile{ID: profile.ID + "-runner-staging", Name: profile.Name + " staging", Driver: "local"}
 	}
+	if err := e.ensureMicrosandboxImageBeforeEnvironment(ctx, current, node.ID); err != nil {
+		failNode(err, nodeRejects(node))
+		return
+	}
 	sb, created, err := e.acquireRunEnvironment(ctx, current, acquireProfile, requirements, func() {
 		e.observe(runID, node.ID, domain.TelemetryEvent{Category: "sandbox", Name: "workspace.waiting", Phase: "wait", Message: lang.Text("等待工作区操作完成", "Waiting for workspace operations to finish")})
 	})

@@ -542,6 +542,8 @@ export function activityFace(step, english = isEnglishUI()) {
     return face("workflow", "正在打开工作区", "已打开工作区", "Opening workspace", "Opened workspace");
   if (name === "workspace_docker_build")
     return face("workflow", "正在构建 Docker 镜像", "已构建 Docker 镜像", "Building Docker image", "Built Docker image");
+  if (name === "workspace_image_prepare")
+    return face("workflow", "正在准备沙箱镜像", "已准备沙箱镜像", "Preparing sandbox image", "Prepared sandbox image");
   if (/workbench_delivery_register/.test(name))
     return face("workflow", "正在登记交付", "已登记交付", "Registering delivery", "Registered delivery");
   if (/workbench_publish_artifact/.test(name))

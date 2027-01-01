@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1339,6 +1340,23 @@ func dockerBuildArgs(image, contextDir string) []string {
 	return []string{"build", "-t", image, contextDir}
 }
 
+// writeDockerfileContextFile writes one validated relative context entry below
+// rootDir through an os.Root handle, refusing path escapes and symlinks.
+func writeDockerfileContextFile(rootDir, name string, data []byte, mode os.FileMode) error {
+	if err := domain.ValidateRelativeFilePath(name); err != nil {
+		return fmt.Errorf("dockerfile file: %w", err)
+	}
+	target := filepath.Join(rootDir, filepath.FromSlash(filepath.Clean(name)))
+	rel, relErr := filepath.Rel(rootDir, target)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("invalid dockerfile file path %q", name)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return writeManagedFile(rootDir, target, data, mode)
+}
+
 func prepareDockerfileBuildContext(workspace string, dockerfile domain.DockerfileDefinition) (string, error) {
 	if strings.TrimSpace(dockerfile.Content) == "" {
 		return "", fmt.Errorf("dockerfile content is empty")
@@ -1361,15 +1379,7 @@ func prepareDockerfileBuildContext(workspace string, dockerfile domain.Dockerfil
 		if filepath.Base(name) == "Dockerfile" && filepath.Dir(filepath.FromSlash(name)) == "." {
 			continue
 		}
-		target := filepath.Join(root, filepath.FromSlash(filepath.Clean(name)))
-		rel, relErr := filepath.Rel(root, target)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return "", fmt.Errorf("invalid dockerfile file path %q", name)
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return "", err
-		}
-		if err := writeManagedFile(workspace, target, []byte(data), 0o644); err != nil {
+		if err := writeDockerfileContextFile(root, name, []byte(data), 0o644); err != nil {
 			return "", err
 		}
 	}
@@ -1525,4 +1535,90 @@ func effectiveIsolatedDockerfile(dockerfile domain.DockerfileDefinition) domain.
 		dockerfile.Content = strings.Replace(dockerfile.Content, legacyIsolatedDockerfileBase, isolatedDockerfileBase, 1)
 	}
 	return dockerfile
+}
+
+// buildRecipeOptions configures a single frozen-recipe docker build from a
+// prepared context. Only recipe/build facts; credentials are never added.
+type buildRecipeOptions struct {
+	contextDir string
+	image      string
+	platform   string // target platform (always non-empty on Microsandbox path)
+	runner     imageCommandRunner
+	progressID string
+	recipe     domain.DockerfileDefinition
+	report     func(domain.WorkspaceImageBuildProgress)
+	onStep     func(lineStep string) // receives dockerBuildStep(line) results for sub-stage tracking
+}
+
+// writeMicrosandboxBuildContext writes only the frozen Dockerfile and validated
+// relative context files into contextDir (AC-02, NFR-002).
+func writeMicrosandboxBuildContext(contextDir string, dockerfile domain.DockerfileDefinition) error {
+	if strings.TrimSpace(dockerfile.Content) == "" {
+		return fmt.Errorf("dockerfile content is empty")
+	}
+	if err := domain.ValidateSandboxBuildContext(dockerfile.Files); err != nil {
+		return fmt.Errorf("dockerfile context: %w", err)
+	}
+	if err := os.MkdirAll(contextDir, 0o700); err != nil {
+		return err
+	}
+	if err := writeManagedFile(contextDir, filepath.Join(contextDir, "Dockerfile"), []byte(dockerfile.Content), 0o600); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(dockerfile.Files))
+	for name := range dockerfile.Files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := writeDockerfileContextFile(contextDir, name, []byte(dockerfile.Files[name]), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// buildDockerImageWithContext runs the Microsandbox frozen-recipe docker build
+// with a fixed「本地构建镜像」stage label, sub-stage tracking via onStep and
+// redacted tail output, returning procwatch tail and error (AC-15, NFR-002).
+func buildDockerImageWithContext(ctx context.Context, opts buildRecipeOptions) (string, error) {
+	args := []string{"build"}
+	if strings.TrimSpace(opts.platform) != "" {
+		args = append(args, "--platform", opts.platform)
+	}
+	args = append(args, "-t", opts.image, opts.contextDir)
+
+	env := microsandboxCommandEnv(true)
+	watch := dockerBuildWatch(opts.recipe)
+	watch.Stage = "msb_build"
+	watch.Label = "本地构建镜像"
+	watch.Redact = redactMicrosandboxOutput
+	report := opts.report
+	buildID := opts.progressID
+	if report != nil {
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Step: MSBStepBuild, Tool: MSBProgressTool})
+	}
+	watch.OnLine = func(line string) {
+		if next := dockerBuildStep(line); next != "" && opts.onStep != nil {
+			opts.onStep(next)
+		}
+	}
+	// Never let procwatch emit raw line tails through a caller observer into
+	// run events (NFR-002); only explicit progress callbacks above are emitted.
+	ctx = procwatch.WithObserver(ctx, nil)
+	var tail string
+	var err error
+	if opts.runner != nil {
+		tail, err = opts.runner.Run(ctx, "docker", args, env, watch)
+	} else {
+		tail, err = procwatch.Run(ctx, func(c context.Context) *exec.Cmd {
+			cmd := exec.CommandContext(c, "docker", args...)
+			cmd.Env = append([]string(nil), env...)
+			return cmd
+		}, watch)
+	}
+	if report != nil {
+		report(domain.WorkspaceImageBuildProgress{ID: buildID, Done: true, Failed: err != nil, Tool: MSBProgressTool})
+	}
+	return tail, err
 }

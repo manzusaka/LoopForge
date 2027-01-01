@@ -69,6 +69,11 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 	requirements, resources := taskSandboxSpec(task)
 	key, id, shared := runSandboxKey(task, requirements, resources)
 	if !shared || d.cfg.DisableRunSandboxReuse {
+		if domain.SandboxDriverKey(task.Sandbox.Profile.Driver) == domain.SandboxDriverMicrosandbox {
+			if _, err := d.prepareMicrosandboxImageForSpec(ctx, task.Sandbox, d.taskControl(task.ID)); err != nil {
+				return nil, nil, err
+			}
+		}
 		sandbox, err := runtime.OpenRemoteSandbox(ctx, task.ID, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
 		if err != nil {
 			return nil, nil, err
@@ -98,6 +103,12 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.sandbox == nil {
+		if domain.SandboxDriverKey(task.Sandbox.Profile.Driver) == domain.SandboxDriverMicrosandbox {
+			if _, err := d.prepareMicrosandboxImageForSpec(ctx, task.Sandbox, d.taskControl(task.ID)); err != nil {
+				release()
+				return nil, nil, err
+			}
+		}
 		sandbox, err := runtime.OpenRemoteSandbox(ctx, id, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
 		if err != nil {
 			release()
